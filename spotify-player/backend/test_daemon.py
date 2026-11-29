@@ -256,6 +256,26 @@ class DaemonTests(unittest.TestCase):
             # Second time should NOT skip because the single removal was consumed
             self.assertFalse(st._should_auto_skip_removed("spotify:track:bad1", "playing"))
 
+    def test_liked_check_and_toggle_webapi(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = sd.SpotifyWebApiClient(Path(tmp) / "data", 19731)
+            calls: list[tuple[str, str, dict | None]] = []
+
+            def fake_request(method: str, path: str, query=None, json_body=None):
+                calls.append((method, path, query))
+                if method == "GET" and path == "/me/library/contains":
+                    return [True, False]
+                return {}
+
+            client.request = fake_request  # type: ignore[method-assign]
+            res = client.check_saved_tracks(["abc123", "spotify:track:def456"])
+            self.assertEqual(res, {"spotify:track:abc123": True, "spotify:track:def456": False})
+            client.set_track_saved("abc123", True)
+            client.set_track_saved("spotify:track:abc123", False)
+            self.assertEqual(calls[0], ("GET", "/me/library/contains", {"uris": "spotify:track:abc123,spotify:track:def456"}))
+            self.assertEqual(calls[1], ("PUT", "/me/library", {"uris": "spotify:track:abc123"}))
+            self.assertEqual(calls[2], ("DELETE", "/me/library", {"uris": "spotify:track:abc123"}))
+
 
 if __name__ == "__main__":
     unittest.main()

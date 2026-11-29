@@ -57,6 +57,7 @@ SPOTIFY_SCOPES = " ".join([
     "playlist-read-private",
     "playlist-read-collaborative",
     "user-library-read",
+    "user-library-modify",
 ])
 MPRIS_BUS = "org.mpris.MediaPlayer2.spotify"
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
@@ -1505,6 +1506,8 @@ class SpotifyWebApiClient:
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             headers["Content-Type"] = "application/json"
+        elif method in ("PUT", "POST"):
+            data = b""
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -1646,6 +1649,62 @@ class SpotifyWebApiClient:
             "offset": offset,
             "hasMore": bool(data.get("next")),
         }
+
+    @staticmethod
+    def _normalize_track_uri(uri_or_id: str) -> str:
+        s = str(uri_or_id or "").strip()
+        if not s:
+            return ""
+        if s.startswith("spotify:track:"):
+            return s
+        if ":" not in s:
+            return f"spotify:track:{s}"
+        return s
+
+    @staticmethod
+    def _extract_track_id(uri_or_id: str) -> str:
+        s = str(uri_or_id or "").strip()
+        if s.startswith("spotify:track:"):
+            return s.split(":")[-1]
+        return s
+
+    def check_saved_tracks(self, uris: list[str]) -> dict[str, bool]:
+        norm_uris: list[str] = []
+        seen: set[str] = set()
+        for raw in uris:
+            u = self._normalize_track_uri(raw)
+            if u and u.startswith("spotify:track:") and u not in seen:
+                seen.add(u)
+                norm_uris.append(u)
+        result: dict[str, bool] = {}
+        for i in range(0, len(norm_uris), 40):
+            chunk = norm_uris[i : i + 40]
+            try:
+                data = self.request("GET", "/me/library/contains", {"uris": ",".join(chunk)})
+            except RuntimeError as exc:
+                if "404" in str(exc) or "400" in str(exc):
+                    ids = [self._extract_track_id(u) for u in chunk]
+                    data = self.request("GET", "/me/tracks/contains", {"ids": ",".join(ids)})
+                else:
+                    raise
+            if isinstance(data, list):
+                for u, flag in zip(chunk, data):
+                    result[u] = bool(flag)
+        return result
+
+    def set_track_saved(self, uri_or_id: str, saved: bool) -> None:
+        uri = self._normalize_track_uri(uri_or_id)
+        if not uri or not uri.startswith("spotify:track:"):
+            raise RuntimeError("Invalid Spotify track URI")
+        method = "PUT" if saved else "DELETE"
+        try:
+            self.request(method, "/me/library", {"uris": uri})
+        except RuntimeError as exc:
+            if "404" in str(exc) or "400" in str(exc):
+                tid = self._extract_track_id(uri)
+                self.request(method, "/me/tracks", {"ids": tid})
+            else:
+                raise
 
     @staticmethod
     def _norm_artist(raw: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -2390,6 +2449,32 @@ class SpotifyDaemonState:
             self._removed_queue_uris[uri] = self._removed_queue_uris.get(uri, 0) + 1
         return {"ok": True, "backend": "auto-skip"}
 
+    def check_liked(self, uris: list[str]) -> dict[str, bool]:
+        clean = [str(u).strip() for u in uris if isinstance(u, str) and str(u).strip()]
+        if not clean:
+            return {}
+        backend = self.active_backend()
+        if backend == "spicetify":
+            res = self.bridge.call("liked_contains", {"uris": clean})
+            raw = res.get("liked") if isinstance(res, dict) else {}
+            return {str(k): bool(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+        if backend == "webapi":
+            return self.webapi.check_saved_tracks(clean)
+        return {}
+
+    def set_liked(self, uri: str, saved: bool) -> dict[str, Any]:
+        u = SpotifyWebApiClient._normalize_track_uri(uri)
+        if not u:
+            raise RuntimeError("Missing track URI")
+        backend = self.active_backend()
+        if backend == "spicetify":
+            self.bridge.call("liked_add" if saved else "liked_remove", {"uri": u})
+            return {"ok": True, "uri": u, "saved": bool(saved), "backend": "spicetify"}
+        if backend == "webapi":
+            self.webapi.set_track_saved(u, bool(saved))
+            return {"ok": True, "uri": u, "saved": bool(saved), "backend": "webapi"}
+        raise RuntimeError("No Spotify backend connected.")
+
     def _prefer_soloist_ctl(self) -> bool:
         return self.playback_engine in ("soloist", "auto") and self.soloist.is_running()
 
@@ -2857,6 +2942,16 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                         self._send_json(400, {"error": "Missing uri"})
                         return
                     self._send_json(200, state.remove_from_queue(uri))
+                elif path == "/api/liked/contains":
+                    uris = body.get("uris") if isinstance(body.get("uris"), list) else []
+                    self._send_json(200, {"ok": True, "liked": state.check_liked(uris)})
+                elif path == "/api/liked/toggle":
+                    uri = str(body.get("uri") or "")
+                    if not uri:
+                        self._send_json(400, {"error": "Missing uri"})
+                        return
+                    saved = bool(body.get("saved", True))
+                    self._send_json(200, state.set_liked(uri, saved))
                 elif path == "/api/player":
                     action = str(body.get("action") or "")
                     self._send_json(200, state.player_action(action, body))

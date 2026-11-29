@@ -188,6 +188,33 @@
     return { ok: true };
   }
 
+  async function handleLikedContains(params) {
+    const uris = Array.isArray(params?.uris) ? params.uris.filter(Boolean) : [];
+    const api = Spicetify.Platform.LibraryAPI;
+    if (!uris.length || !api || typeof api.contains !== "function") {
+      return { liked: {} };
+    }
+    const flags = await api.contains(...uris);
+    const liked = {};
+    uris.forEach((u, i) => {
+      liked[u] = Boolean(Array.isArray(flags) ? flags[i] : false);
+    });
+    return { liked };
+  }
+
+  async function handleLikedSet(params, saved) {
+    const uri = String(params?.uri || "");
+    if (!uri) throw new Error("Missing track URI");
+    const api = Spicetify.Platform.LibraryAPI;
+    if (!api) throw new Error("Spicetify LibraryAPI unavailable");
+    if (saved) {
+      await api.add({ uris: [uri] });
+    } else {
+      await api.remove({ uris: [uri] });
+    }
+    return { ok: true, uri, saved: Boolean(saved) };
+  }
+
   async function handleQueueRemove(params) {
     const uri = String(params?.uri || "");
     if (!uri) throw new Error("Missing track URI");
@@ -251,6 +278,12 @@
         return handlePlaylistTracks(params);
       case "liked":
         return handleLiked(params);
+      case "liked_contains":
+        return handleLikedContains(params);
+      case "liked_add":
+        return handleLikedSet(params, true);
+      case "liked_remove":
+        return handleLikedSet(params, false);
       case "search":
         return handleSearch(params);
       case "queue":

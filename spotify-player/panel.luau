@@ -74,6 +74,8 @@ local TRACK_ROW_GAP = 3
 local trackListRev = 0
 local playlistsRev = 0
 local openRev = 0
+local likedMap: { [string]: boolean } = {}
+local likedRev = 0
 local verifiedCovers: { [string]: boolean } = {}
 local cachedSidebarKey = ""
 local cachedSidebarNode = nil
@@ -218,6 +220,118 @@ local function removeFromQueue(track: { [string]: any }, idx: number)
       loadQueue()
     else
       noctalia.notify(tr("queue.removed"), tostring(track.name or ""))
+    end
+  end)
+end
+
+local function normalizeTrackUri(uriOrId: string?): string
+  local s = noctalia.string.trim(tostring(uriOrId or ""))
+  if s == "" then
+    return ""
+  end
+  if s:sub(1, 14) == "spotify:track:" then
+    return s
+  end
+  if s:find(":", 1, true) == nil then
+    return `spotify:track:{s}`
+  end
+  return ""
+end
+
+local function isTrackLiked(uriOrId: string?): boolean
+  local u = normalizeTrackUri(uriOrId)
+  if u == "" then
+    return false
+  end
+  return likedMap[u] == true
+end
+
+local function checkLikedUris(uris: { string })
+  if activeBackend() == "none" then
+    return
+  end
+  local pending = {}
+  local seen = {}
+  for _, raw in ipairs(uris) do
+    local u = normalizeTrackUri(raw)
+    if u ~= "" and not seen[u] and likedMap[u] == nil then
+      seen[u] = true
+      table.insert(pending, u)
+    end
+  end
+  if #pending == 0 then
+    return
+  end
+  common.httpPostJson("/api/liked/contains", { uris = pending }, function(data, err)
+    if err ~= nil or type(data) ~= "table" or type(data.liked) ~= "table" then
+      return
+    end
+    local changed = false
+    for u, flag in pairs(data.liked) do
+      local b = flag == true
+      if likedMap[u] ~= b then
+        likedMap[u] = b
+        changed = true
+      end
+    end
+    if changed then
+      likedRev += 1
+      render()
+    end
+  end)
+end
+
+local function checkLikedTracks(tracks: { any })
+  local uris = {}
+  for _, t in ipairs(tracks) do
+    if type(t) == "table" then
+      local u = normalizeTrackUri(t.uri or t.id)
+      if u ~= "" then
+        table.insert(uris, u)
+      end
+    end
+  end
+  if #uris > 0 then
+    checkLikedUris(uris)
+  end
+end
+
+local function toggleLikeTrack(uriOrId: string?, trackName: string?)
+  local u = normalizeTrackUri(uriOrId)
+  if u == "" then
+    return
+  end
+  if activeBackend() == "none" then
+    noctalia.notifyError(tr("title"), tr("launcher.not_connected"))
+    return
+  end
+  local prev = likedMap[u] == true
+  local nextSaved = not prev
+  likedMap[u] = nextSaved
+  likedRev += 1
+  if not nextSaved and activeView == "liked" then
+    for i = #trackList, 1, -1 do
+      if normalizeTrackUri(trackList[i].uri or trackList[i].id) == u then
+        table.remove(trackList, i)
+        trackListTotal = math.max(0, trackListTotal - 1)
+        trackListOffset = #trackList
+        trackListRev += 1
+      end
+    end
+  end
+  render()
+  common.httpPostJson("/api/liked/toggle", { uri = u, saved = nextSaved }, function(_data, err)
+    if err ~= nil then
+      likedMap[u] = prev
+      likedRev += 1
+      noctalia.notifyError(tr("title"), err)
+      if activeView == "liked" then
+        loadLiked(false)
+      else
+        render()
+      end
+    else
+      noctalia.notify(nextSaved and tr("tracks.liked") or tr("tracks.unliked"), tostring(trackName or ""))
     end
   end)
 end
@@ -463,6 +577,13 @@ loadLiked = function(append: boolean)
       return
     end
     local incoming = type(data.tracks) == "table" and data.tracks or {}
+    for _, t in ipairs(incoming) do
+      local u = normalizeTrackUri(t.uri or t.id)
+      if u ~= "" then
+        likedMap[u] = true
+      end
+    end
+    likedRev += 1
     if append then
       for _, t in ipairs(incoming) do
         table.insert(trackList, t)
@@ -527,6 +648,7 @@ loadPlaylistTracks = function(pl: { [string]: any }, append: boolean)
     trackListOffset = #trackList
     trackListHasMore = data.hasMore == true
     trackListRev += 1
+    checkLikedTracks(incoming)
     if hasUncachedCovers(incoming) then
       scheduleCoverRefresh()
     end
@@ -564,6 +686,7 @@ runSearch = function(query: string)
     searchResults = type(data.tracks) == "table" and data.tracks or {}
     searchArtists = type(data.artists) == "table" and data.artists or {}
     searchAlbums = type(data.albums) == "table" and data.albums or {}
+    checkLikedTracks(searchResults)
     if hasUncachedCovers(searchResults) or hasUncachedCovers(searchArtists) or hasUncachedCovers(searchAlbums) then
       scheduleCoverRefresh()
     end
@@ -591,6 +714,7 @@ local function openArtist(artist: { [string]: any })
       return
     end
     artistViewData = data
+    checkLikedTracks(data.tracks or {})
     if hasUncachedCovers(data.tracks or {}) or hasUncachedCovers(data.albums or {}) then
       scheduleCoverRefresh()
     end
@@ -618,6 +742,7 @@ local function openAlbum(album: { [string]: any }, returnView: string)
       return
     end
     albumViewData = data
+    checkLikedTracks(data.tracks or {})
     if hasUncachedCovers(data.tracks or {}) then
       scheduleCoverRefresh()
     end
@@ -643,6 +768,10 @@ loadQueue = function()
     end
     queueCurrent = type(data.current) == "table" and data.current or nil
     queueItems = type(data.queue) == "table" and data.queue or {}
+    if queueCurrent ~= nil then
+      checkLikedTracks({ queueCurrent })
+    end
+    checkLikedTracks(queueItems)
     if hasUncachedCovers(queueItems) then
       scheduleCoverRefresh()
     end
@@ -811,6 +940,7 @@ local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: 
   local tid = tostring(track.id or "")
   local rowKey = `trk-{idx}-{uri}`
   local isPlaying = playingTrackId ~= "" and (tid == playingTrackId or uri:find(playingTrackId, 1, true) ~= nil)
+  local liked = isTrackLiked(uri ~= "" and uri or tid)
   contextTracks[rowKey] = { track = track, contextUri = contextUri }
 
   local subtitle = tostring(track.artists or "")
@@ -853,6 +983,17 @@ local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: 
       color = "on_surface_variant",
     }),
     ui.button({
+      key = `lbtn-{idx}-{uri}-{if liked then "1" else "0"}`,
+      glyph = liked and "heart-filled" or "heart",
+      glyphSize = 15,
+      variant = liked and "secondary" or "ghost",
+      controlSize = "sm",
+      tooltip = liked and tr("tracks.unlike") or tr("tracks.like"),
+      onClick = function()
+        toggleLikeTrack(uri ~= "" and uri or tid, tostring(track.name or ""))
+      end,
+    }),
+    ui.button({
       key = `qbtn-{idx}-{uri}`,
       glyph = "playlist-add",
       glyphSize = 15,
@@ -866,6 +1007,7 @@ local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: 
         panel.openContextMenu({
           items = {
             { id = "play", label = tr("menu.play") },
+            { id = "like", label = liked and tr("tracks.unlike") or tr("tracks.like") },
             { id = "queue", label = tr("menu.queue") },
             { kind = "separator" },
             { id = "copy_uri", label = tr("menu.copy_uri") },
@@ -920,7 +1062,7 @@ local function buildTrackListView(playingTrackId: string)
   end
 
   local totalLoaded = #trackList
-  local rowsCacheKey = `{activeView}|{trackListRev}|{playingTrackId}|{if tracksLoading then "1" else "0"}|{if trackListHasMore then "1" else "0"}|{contentError}`
+  local rowsCacheKey = `{activeView}|{trackListRev}|{likedRev}|{playingTrackId}|{if tracksLoading then "1" else "0"}|{if trackListHasMore then "1" else "0"}|{contentError}`
 
   local rows
   if rowsCacheKey == cachedTracksKey and cachedTracksRows ~= nil then
@@ -1337,6 +1479,7 @@ local function buildQueueRow(track: { [string]: any }, idx: number, playingTrack
   local tid = tostring(track.id or "")
   local rowKey = `qtrk-{idx}-{uri}`
   local isPlaying = playingTrackId ~= "" and (tid == playingTrackId or uri:find(playingTrackId, 1, true) ~= nil)
+  local liked = isTrackLiked(uri ~= "" and uri or tid)
 
   local subtitle = tostring(track.artists or "")
   if type(track.album) == "string" and track.album ~= "" then
@@ -1376,6 +1519,17 @@ local function buildQueueRow(track: { [string]: any }, idx: number, playingTrack
       text = common.formatMs(track.durationMs),
       fontSize = 11,
       color = "on_surface_variant",
+    }),
+    ui.button({
+      key = `qlike-{idx}-{uri}-{if liked then "1" else "0"}`,
+      glyph = liked and "heart-filled" or "heart",
+      glyphSize = 15,
+      variant = liked and "secondary" or "ghost",
+      controlSize = "sm",
+      tooltip = liked and tr("tracks.unlike") or tr("tracks.like"),
+      onClick = function()
+        toggleLikeTrack(uri ~= "" and uri or tid, tostring(track.name or ""))
+      end,
     }),
     ui.button({
       key = `qrm-{idx}-{uri}`,
@@ -1926,41 +2080,62 @@ local function buildNowPlayingBar(cur: any)
     elseif displayVol < 50 then "volume-2"
     else "volume"
 
+  local curLiked = hasTrack and curTrackId ~= "" and isTrackLiked(curTrackId)
+
   return ui.row({
     fill = "surface_container",
     radius = rad(12),
     paddingH = 14,
     paddingV = 10,
-    gap = 14,
+    gap = 12,
     align = "center",
   }, {
-    -- Left: track info & album art (clicks open Lyrics)
+    -- Left: track info & album art (clicks open Lyrics) + Like toggle button
     ui.row({
-      width = 230,
-      gap = 10,
+      width = 250,
+      gap = 6,
       align = "center",
-      onClick = function()
-        activeView = "lyrics"
-        updateTickMode()
-        render()
-      end,
     }, {
-      coverThumb(coverPath, 46, "brand-spotify", 8),
-      ui.column({ flexGrow = 1, gap = 2, align = "stretch" }, {
-        ui.label({
-          text = title,
-          fontSize = 13,
-          fontWeight = "semibold",
-          color = "on_surface",
-          maxLines = 1,
-        }),
-        ui.label({
-          text = artist,
-          fontSize = 11,
-          color = "on_surface_variant",
-          maxLines = 1,
+      ui.row({
+        flexGrow = 1,
+        gap = 10,
+        align = "center",
+        onClick = function()
+          activeView = "lyrics"
+          updateTickMode()
+          render()
+        end,
+      }, {
+        coverThumb(coverPath, 46, "brand-spotify", 8),
+        ui.column({ flexGrow = 1, gap = 2, align = "stretch" }, {
+          ui.label({
+            text = title,
+            fontSize = 13,
+            fontWeight = "semibold",
+            color = "on_surface",
+            maxLines = 1,
+          }),
+          ui.label({
+            text = artist,
+            fontSize = 11,
+            color = "on_surface_variant",
+            maxLines = 1,
+          }),
         }),
       }),
+      if hasTrack and curTrackId ~= ""
+        then ui.button({
+          key = `now-like-{curTrackId}-{if curLiked then "1" else "0"}`,
+          glyph = curLiked and "heart-filled" or "heart",
+          glyphSize = 16,
+          variant = curLiked and "secondary" or "ghost",
+          controlSize = "sm",
+          tooltip = curLiked and tr("tracks.unlike") or tr("tracks.like"),
+          onClick = function()
+            toggleLikeTrack(curTrackId, title)
+          end,
+        })
+        else ui.spacer({ width = 0, height = 0 }),
     }),
 
     -- Center: transport controls + live seek slider
@@ -2331,6 +2506,8 @@ function onTrackMenuAction(actionId: string, context: string)
   local uri = tostring(entry.track.uri or "")
   if actionId == "play" then
     playTrack(uri, entry.contextUri, tostring(entry.track.albumUri or ""))
+  elseif actionId == "like" then
+    toggleLikeTrack(uri ~= "" and uri or tostring(entry.track.id or ""), tostring(entry.track.name or ""))
   elseif actionId == "queue" then
     enqueueTrack(entry.track)
   elseif actionId == "copy_uri" and uri ~= "" then
@@ -2388,6 +2565,10 @@ function onOpen(context: string?)
   updateTickMode()
   syncStatusAndData(ctx == "")
   refreshRemotePlayer(false)
+  local openCur = common.currentPlayer(remotePlayer)
+  if openCur ~= nil and tostring(openCur.trackId or "") ~= "" then
+    checkLikedUris({ tostring(openCur.trackId) })
+  end
   render()
 end
 
@@ -2412,6 +2593,9 @@ function update()
   local tid = (cur ~= nil and tostring(cur.trackId or "")) or ""
   if tid ~= lastObservedTrackId then
     lastObservedTrackId = tid
+    if tid ~= "" then
+      checkLikedUris({ tid })
+    end
     if activeView == "queue" and activeBackend() ~= "none" then
       loadQueue()
     end
