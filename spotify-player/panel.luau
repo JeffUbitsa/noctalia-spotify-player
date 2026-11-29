@@ -56,7 +56,15 @@ local loopMode = "None" -- "None" | "Playlist" | "Track"
 local seekDraftMs = nil
 local seekLockUntilMs = 0
 local seekTargetMs = 0
+local seekSetAtMs = 0
+local seekTrackId = ""
+local seekSentVal1 = -1
+local seekSentVal2 = -1
+local seekSentAtMs = 0
 local volumeDraftPct = nil
+local volSentVal1 = -1
+local volSentVal2 = -1
+local volSentAtMs = 0
 local hoveredTrackKey = nil
 local hoveredPlaylistId = nil
 
@@ -134,10 +142,51 @@ local function sendPlayerAction(payload: { [string]: any })
   end)
 end
 
+local function effectivePositionMs(cur: any): number
+  if type(cur) ~= "table" then
+    return 0
+  end
+  local lengthMs = math.max(0, math.floor(tonumber(cur.lengthMs) or 0))
+  local rawPos = math.floor(tonumber(cur.positionMs) or 0)
+  local now = noctalia.nowMs()
+  if now < seekLockUntilMs and tostring(cur.trackId or "") == seekTrackId then
+    if math.abs(rawPos - seekTargetMs) > 2500 then
+      rawPos = seekTargetMs
+      if cur.status == "Playing" and seekSetAtMs > 0 then
+        rawPos += math.max(0, math.floor(now - seekSetAtMs))
+      end
+    else
+      seekLockUntilMs = 0
+    end
+  end
+  if lengthMs > 0 then
+    return math.clamp(rawPos, 0, lengthMs)
+  end
+  return math.max(0, rawPos)
+end
+
+local function seekToPosition(targetMs: number, mprisTrackId: string, curTrackId: string?)
+  local target = math.max(0, math.floor(targetMs))
+  local now = noctalia.nowMs()
+  seekDraftMs = nil
+  seekTargetMs = target
+  seekSetAtMs = now
+  seekLockUntilMs = now + 900
+  seekTrackId = tostring(curTrackId or (type(remotePlayer) == "table" and remotePlayer.trackId) or "")
+  if type(remotePlayer) == "table" and remotePlayer.active == true then
+    remotePlayer.positionMs = target
+    remotePlayer.fetchedAtMs = now
+  end
+  sendPlayerAction({ action = "seek", positionMs = target, trackId = mprisTrackId })
+  render()
+end
+
 local function playTrack(uri: string, contextUri: string?, albumUri: string?)
   if uri == "" then
     return
   end
+  seekDraftMs = nil
+  seekLockUntilMs = 0
   local payload: { [string]: any } = { uri = uri }
   if type(contextUri) == "string" and contextUri ~= "" then
     payload.contextUri = contextUri
@@ -1402,8 +1451,9 @@ local function buildLyricsView(cur: any)
 
   local title = tostring(cur.title or "")
   local artist = tostring(cur.artist or "")
-  local posMs = tonumber(cur.positionMs) or 0
+  local posMs = effectivePositionMs(cur)
   local trackId = tostring(cur.mprisTrackId or "")
+  local curTrackId = tostring(cur.trackId or "")
   local coverPath = if coverExists(cur.coverPath)
     then cur.coverPath
     else nowCoverPath
@@ -1475,7 +1525,7 @@ local function buildLyricsView(cur: any)
         radius = rad(8),
         fill = "primary/0.12",
         onClick = function()
-          sendPlayerAction({ action = "seek", positionMs = startMs, trackId = trackId })
+          seekToPosition(startMs, trackId, curTrackId)
         end,
       }, {
         ui.fillLabel({
@@ -1498,7 +1548,7 @@ local function buildLyricsView(cur: any)
         radius = rad(6),
         onClick = if synced and tMs >= 0
           then function()
-            sendPlayerAction({ action = "seek", positionMs = tMs, trackId = trackId })
+            seekToPosition(tMs, trackId, curTrackId)
           end
           else nil,
       }, {
@@ -1841,10 +1891,24 @@ local function buildNowPlayingBar(cur: any)
   local title = hasTrack and tostring(cur.title or "") or tr("player.idle")
   local artist = hasTrack and tostring(cur.artist or "") or tr("title")
   local lengthMs = hasTrack and math.max(1000, math.floor(tonumber(cur.lengthMs) or 0)) or 1000
-  local livePosMs = hasTrack and math.clamp(math.floor(tonumber(cur.positionMs) or 0), 0, lengthMs) or 0
+  local livePosMs = hasTrack and effectivePositionMs(cur) or 0
   local displayPosMs = seekDraftMs ~= nil and seekDraftMs or livePosMs
+  local sliderMaxMs = math.max(1000, math.floor(lengthMs / 1000) * 1000)
+  local sliderValMs = math.clamp(math.floor(displayPosMs / 1000) * 1000, 0, sliderMaxMs)
+  if sliderValMs ~= seekSentVal1 then
+    seekSentVal2 = seekSentVal1
+    seekSentVal1 = sliderValMs
+    seekSentAtMs = noctalia.nowMs()
+  end
   local displayVol = volumeDraftPct ~= nil and volumeDraftPct or volumePct
+  local volSliderVal = math.clamp(math.floor(displayVol / 2 + 0.5) * 2, 0, 100)
+  if volSliderVal ~= volSentVal1 then
+    volSentVal2 = volSentVal1
+    volSentVal1 = volSliderVal
+    volSentAtMs = noctalia.nowMs()
+  end
   local trackId = hasTrack and tostring(cur.mprisTrackId or "") or ""
+  local curTrackId = hasTrack and tostring(cur.trackId or "") or ""
   local coverPath = ""
   if hasTrack then
     if coverExists(cur.coverPath) then
@@ -1877,6 +1941,7 @@ local function buildNowPlayingBar(cur: any)
       align = "center",
       onClick = function()
         activeView = "lyrics"
+        updateTickMode()
         render()
       end,
     }, {
@@ -1920,6 +1985,8 @@ local function buildNowPlayingBar(cur: any)
           variant = "ghost",
           controlSize = "sm",
           onClick = function()
+            seekDraftMs = nil
+            seekLockUntilMs = 0
             sendPlayerAction({ action = "previous" })
           end,
         }),
@@ -1948,6 +2015,8 @@ local function buildNowPlayingBar(cur: any)
           variant = "ghost",
           controlSize = "sm",
           onClick = function()
+            seekDraftMs = nil
+            seekLockUntilMs = 0
             sendPlayerAction({ action = "next" })
           end,
         }),
@@ -1982,28 +2051,26 @@ local function buildNowPlayingBar(cur: any)
         ui.slider({
           key = "seek-slider",
           min = 0,
-          max = lengthMs,
+          max = sliderMaxMs,
           step = 1000,
-          value = displayPosMs,
+          value = sliderValMs,
           flexGrow = 1,
           controlSize = "sm",
           enabled = hasTrack,
           onChange = function(val: string)
-            seekDraftMs = math.floor(tonumber(val) or 0)
+            local n = math.floor(tonumber(val) or 0)
+            local now = noctalia.nowMs()
+            -- ui.slider also fires onChange when render() updates `value`
+            -- programmatically; ignore those echoes so seekDraftMs never locks.
+            if seekDraftMs == nil and (n == seekSentVal1 or (n == seekSentVal2 and (now - seekSentAtMs) < 400)) then
+              return
+            end
+            seekDraftMs = n
             render()
           end,
           onDragEnd = function()
             if seekDraftMs ~= nil then
-              local target = seekDraftMs
-              seekDraftMs = nil
-              seekTargetMs = target
-              seekLockUntilMs = noctalia.nowMs() + 600
-              if type(remotePlayer) == "table" and remotePlayer.active == true then
-                remotePlayer.positionMs = target
-                remotePlayer.fetchedAtMs = noctalia.nowMs()
-              end
-              sendPlayerAction({ action = "seek", positionMs = target, trackId = trackId })
-              render()
+              seekToPosition(seekDraftMs, trackId, curTrackId)
             end
           end,
         }),
@@ -2029,6 +2096,7 @@ local function buildNowPlayingBar(cur: any)
           tooltip = tr("nav.lyrics"),
           onClick = function()
             activeView = activeView == "lyrics" and "liked" or "lyrics"
+            updateTickMode()
             render()
           end,
         }),
@@ -2080,11 +2148,16 @@ local function buildNowPlayingBar(cur: any)
         min = 0,
         max = 100,
         step = 2,
-        value = displayVol,
+        value = volSliderVal,
         flexGrow = 1,
         controlSize = "sm",
         onChange = function(val: string)
-          volumeDraftPct = math.floor(tonumber(val) or 0)
+          local n = math.floor(tonumber(val) or 0)
+          local now = noctalia.nowMs()
+          if volumeDraftPct == nil and (n == volSentVal1 or (n == volSentVal2 and (now - volSentAtMs) < 400)) then
+            return
+          end
+          volumeDraftPct = n
           render()
         end,
         onDragEnd = function()
@@ -2202,6 +2275,12 @@ end)
 noctalia.state.watch("remote_player", function(value)
   if type(value) == "table" then
     local now = noctalia.nowMs()
+    local prevUri = type(remotePlayer) == "table" and tostring(remotePlayer.uri or "") or ""
+    local nextUri = tostring(value.uri or "")
+    if prevUri ~= "" and nextUri ~= "" and prevUri ~= nextUri then
+      seekDraftMs = nil
+      seekLockUntilMs = 0
+    end
     -- Re-anchor timestamp to this VM's own clock so position projection never drifts
     value.fetchedAtMs = now
     if now < seekLockUntilMs and type(remotePlayer) == "table" and value.uri == remotePlayer.uri then
@@ -2317,7 +2396,12 @@ function onClose()
   panel.setNeedsFrameTick(false)
   frameTickEnabled = false
   seekDraftMs = nil
+  seekLockUntilMs = 0
+  seekSentVal1 = -1
+  seekSentVal2 = -1
   volumeDraftPct = nil
+  volSentVal1 = -1
+  volSentVal2 = -1
   hoveredTrackKey = nil
   hoveredPlaylistId = nil
 end
