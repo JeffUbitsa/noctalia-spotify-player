@@ -1,0 +1,140 @@
+# Noctalia Spotify Player
+# Full-featured native Noctalia player for Spotify with dynamic wallpaper-based
+# colors, playlist sidebar, track picker, queue management, search, synced
+# lyrics, bar widget, and /sp launcher provider.
+# Supports both direct local control via Spicetify WebSocket bridge (no Web API)
+# and official Spotify Web API (OAuth 2.0 PKCE) + instant local MPRIS control.
+
+id = "makes/spotify-player"
+name = "Spotify Player"
+version = "1.0.0"
+plugin_api = 51
+author = "makes"
+license = "MIT"
+dependencies = ["python3"]
+tags = ["music", "media", "launcher"]
+icon = "brand-spotify"
+description = "Native Noctalia Spotify player with playlists, search, queue, synced lyrics, and dynamic wallpaper colors."
+
+[[setting]]
+key = "backend_mode"
+type = "select"
+label_key = "settings.backend_mode.label"
+description_key = "settings.backend_mode.description"
+default = "auto"
+options = [
+  { value = "auto", label_key = "settings.backend_mode.options.auto" },
+  { value = "spicetify", label_key = "settings.backend_mode.options.spicetify" },
+  { value = "webapi", label_key = "settings.backend_mode.options.webapi" },
+]
+
+[[setting]]
+key = "client_id"
+type = "string"
+label_key = "settings.client_id.label"
+description_key = "settings.client_id.description"
+default = ""
+visible_when = { key = "backend_mode", values = ["auto", "webapi"] }
+
+[[setting]]
+key = "daemon_port"
+type = "int"
+label_key = "settings.daemon_port.label"
+description_key = "settings.daemon_port.description"
+default = 19731
+min = 1024
+max = 65535
+
+[[setting]]
+key = "search_limit"
+type = "int"
+label_key = "settings.search_limit.label"
+description_key = "settings.search_limit.description"
+default = 10
+min = 5
+max = 25
+
+[[setting]]
+key = "playback_engine"
+type = "select"
+label_key = "settings.playback_engine.label"
+description_key = "settings.playback_engine.description"
+default = "soloist"
+options = [
+  { value = "soloist", label_key = "settings.playback_engine.options.soloist" },
+  { value = "spotify_desktop", label_key = "settings.playback_engine.options.spotify_desktop" },
+  { value = "auto", label_key = "settings.playback_engine.options.auto" },
+]
+
+[[setting]]
+key = "soloist_api_key"
+type = "string"
+label_key = "settings.soloist_api_key.label"
+description_key = "settings.soloist_api_key.description"
+default = ""
+visible_when = { key = "playback_engine", values = ["soloist", "auto"] }
+
+[[setting]]
+key = "soloist_name"
+type = "string"
+label_key = "settings.soloist_name.label"
+description_key = "settings.soloist_name.description"
+default = "Noctalia"
+visible_when = { key = "playback_engine", values = ["soloist", "auto"] }
+
+[[setting]]
+key = "soloist_auto_update"
+type = "bool"
+label_key = "settings.soloist_auto_update.label"
+description_key = "settings.soloist_auto_update.description"
+default = true
+visible_when = { key = "playback_engine", values = ["soloist", "auto"] }
+
+[[setting]]
+key = "auto_launch_spotify"
+type = "bool"
+label_key = "settings.auto_launch_spotify.label"
+description_key = "settings.auto_launch_spotify.description"
+default = true
+visible_when = { key = "playback_engine", values = ["spotify_desktop", "auto"] }
+
+[[service]]
+id = "service"
+entry = "service.luau"
+
+[[panel]]
+id = "player"
+entry = "panel.luau"
+width = 960
+height = 660
+placement = "floating"
+position = "center"
+dismiss_on_outside_click = true
+
+[[widget]]
+id = "bar"
+entry = "widget.luau"
+
+  [[widget.setting]]
+  key = "show_controls"
+  type = "bool"
+  label_key = "settings.show_controls.label"
+  description_key = "settings.show_controls.description"
+  default = true
+
+  [[widget.setting]]
+  key = "max_title_length"
+  type = "int"
+  label_key = "settings.max_title_length.label"
+  description_key = "settings.max_title_length.description"
+  default = 32
+  min = 12
+  max = 64
+
+[[launcher_provider]]
+id = "search"
+entry = "launcher.luau"
+prefix = "sp"
+glyph = "brand-spotify"
+include_in_global_search = false
+debounce_ms = 220

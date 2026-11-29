@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for spotify_daemon.py."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import socket
+import struct
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+import spotify_daemon as sd
+
+
+def ws_send_client_frame(sock: socket.socket, text: str) -> None:
+    payload = text.encode("utf-8")
+    mask = os.urandom(4)
+    header = bytearray([0x81])
+    length = len(payload)
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    sock.sendall(bytes(header) + mask + masked)
+
+
+def ws_recv_server_frame(sock: socket.socket) -> str:
+    def recv_exact(n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf.extend(chunk)
+        return bytes(buf)
+
+    head = recv_exact(2)
+    length = head[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", recv_exact(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", recv_exact(8))[0]
+    return recv_exact(length).decode("utf-8")
+
+
+class DaemonTests(unittest.TestCase):
+    def test_parse_lrc(self) -> None:
+        raw = """
+[ti:Test Song]
+[00:12.50]First line
+[01:05.125]Second line
+[00:05.00][00:30.00]Chorus line
+"""
+        lines = sd.parse_lrc(raw)
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[0], {"timeMs": 5000, "text": "Chorus line"})
+        self.assertEqual(lines[1], {"timeMs": 12500, "text": "First line"})
+        self.assertEqual(lines[2], {"timeMs": 30000, "text": "Chorus line"})
+        self.assertEqual(lines[3], {"timeMs": 65125, "text": "Second line"})
+
+    def test_spicetify_websocket_bridge_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = Path(tmp) / "cache"
+            server = sd.ReusableThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                sd.make_handler(sd.SpotifyDaemonState(data_dir, cache_dir, 0, "auto", "")),
+            )
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+
+            # Connect fake Spicetify WebSocket client
+            ws = socket.create_connection(("127.0.0.1", port), timeout=5)
+            key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+            req = (
+                f"GET /ws HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            ws.sendall(req.encode("ascii"))
+            resp = ws.recv(4096).decode("ascii")
+            self.assertIn("101 Switching Protocols", resp)
+            expected_accept = base64.b64encode(
+                hashlib.sha1((key + sd.WS_MAGIC).encode("ascii")).digest()
+            ).decode("ascii")
+            self.assertIn(expected_accept, resp)
+
+            ws_send_client_frame(ws, json.dumps({"type": "hello", "version": "1.0.0", "user": "tester"}))
+
+            def fake_spicetify_loop() -> None:
+                try:
+                    while True:
+                        msg = json.loads(ws_recv_server_frame(ws))
+                        if msg["method"] == "playlists":
+                            reply = {
+                                "id": msg["id"],
+                                "ok": True,
+                                "result": {
+                                    "playlists": [
+                                        {"id": "pl1", "uri": "spotify:playlist:pl1", "name": "Synthwave", "total": 12, "coverUrl": ""}
+                                    ]
+                                },
+                            }
+                        elif msg["method"] == "queue_add":
+                            reply = {"id": msg["id"], "ok": True, "result": {"ok": True}}
+                        else:
+                            reply = {"id": msg["id"], "ok": False, "error": "unsupported"}
+                        ws_send_client_frame(ws, json.dumps(reply))
+                except Exception:
+                    pass
+
+            wt = threading.Thread(target=fake_spicetify_loop, daemon=True)
+            wt.start()
+            time.sleep(0.1)
+
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
+                    st = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(st["activeBackend"], "spicetify")
+                self.assertTrue(st["spicetify"]["connected"])
+                self.assertEqual(st["spicetify"]["client"]["user"], "tester")
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/playlists", timeout=5) as r:
+                    pl = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(pl["backend"], "spicetify")
+                self.assertEqual(pl["playlists"][0]["name"], "Synthwave")
+
+                add_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/queue/add",
+                    data=json.dumps({"uri": "spotify:track:123"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(add_req, timeout=5) as r:
+                    added = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(added["ok"])
+            finally:
+                ws.close()
+                server.shutdown()
+                server.server_close()
+
+    def test_device_matching_and_smart_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = sd.SpotifyDaemonState(
+                Path(tmp) / "data",
+                Path(tmp) / "cache",
+                0,
+                "webapi",
+                "",
+                playback_engine="soloist",
+                soloist_name="Noctalia",
+                soloist_auto_update=False,
+            )
+            devices = [
+                {"id": "dev-desk", "name": "arch-pc", "type": "Computer", "is_active": True},
+                {"id": "dev-sol", "name": "Noctalia", "type": "Speaker", "is_active": False},
+            ]
+            self.assertEqual(st._find_matching_device(devices, "soloist")["id"], "dev-sol")
+            self.assertEqual(st._find_matching_device(devices, "spotify_desktop")["id"], "dev-desk")
+            self.assertEqual(st._find_matching_device(devices, "auto")["id"], "dev-desk")
+            inactive = [dict(d, is_active=False) for d in devices]
+            self.assertEqual(st._find_matching_device(inactive, "auto")["id"], "dev-sol")
+
+            # Smart wait resolves once device appears on 2nd poll
+            calls = {"n": 0}
+            def fake_list_devices():
+                calls["n"] += 1
+                return [] if calls["n"] < 2 else [{"id": "dev-desk", "name": "arch-pc", "type": "Computer"}]
+            st.webapi.list_devices = fake_list_devices  # type: ignore[method-assign]
+            found = st._wait_for_device("spotify_desktop", timeout_sec=3.0)
+            self.assertEqual(found, "dev-desk")
+            self.assertGreaterEqual(calls["n"], 2)
+
+    def test_soloist_seek_does_not_drop_to_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            covers = sd.CoverCache(Path(tmp))
+            events = sd.EventBroadcaster()
+            sub = events.subscribe()
+            ws = sd.SoloistWsClient("127.0.0.1", 19732, covers, events)
+            ws._connected = True
+            now_ms = int(time.time() * 1000)
+            # Initial playing state at 30s
+            ws._handle_frame(json.dumps({
+                "type": "playback_state",
+                "status": "playing",
+                "item": {
+                    "uri": "spotify:track:abc",
+                    "decorations": {
+                        "identity": {"name": "Song"},
+                        "playback": {"duration_ms": 200000},
+                    },
+                },
+                "position": {"position_ms": 30000, "timestamp_ms": now_ms, "speed": 1},
+                "volume": 70,
+                "is_active": True,
+                "options": {"shuffle": False, "repeat": "off"},
+            }))
+            # Exact Soloist seek sequence: playback_changed(buffering) -> playback_state(buffering)
+            # -> position_sync(60000, speed=0) -> playback_changed(playing) -> position_sync(60002, speed=1)
+            ws._handle_frame(json.dumps({"type": "playback_changed", "status": "buffering"}))
+            ws._handle_frame(json.dumps({
+                "type": "playback_state",
+                "status": "buffering",
+                "item": {"uri": "spotify:track:abc", "decorations": {"identity": {"name": "Song"}, "playback": {"duration_ms": 200000}}},
+                "position": {"position_ms": 0, "timestamp_ms": now_ms, "speed": 0},
+                "volume": 70,
+                "is_active": True,
+                "options": {"shuffle": False, "repeat": "off"},
+            }))
+            ws._handle_frame(json.dumps({"type": "position_sync", "position": {"position_ms": 60000, "timestamp_ms": now_ms, "speed": 0}}))
+            ws._handle_frame(json.dumps({"type": "playback_changed", "status": "playing"}))
+            ws._handle_frame(json.dumps({"type": "position_sync", "position": {"position_ms": 60002, "timestamp_ms": now_ms, "speed": 1}}))
+
+            snap = ws.get_snapshot()
+            self.assertIsNotNone(snap)
+            assert snap is not None
+            self.assertTrue(snap["active"])
+            self.assertTrue(snap["isPlaying"])
+            self.assertGreaterEqual(snap["positionMs"], 59900)
+            # Ensure NO published event during seek ever emitted active=False or position=0
+            for raw_ev in sub[1]:
+                ev = json.loads(raw_ev)["data"]
+                self.assertTrue(ev["active"])
+                self.assertGreaterEqual(ev["positionMs"], 29900)
+
+    def test_queue_remove_auto_skips_removed_track(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = sd.SpotifyDaemonState(
+                Path(tmp) / "data",
+                Path(tmp) / "cache",
+                0,
+                "webapi",
+                "",
+                playback_engine="soloist",
+                soloist_auto_update=False,
+            )
+            st.remove_from_queue("spotify:track:bad1")
+            self.assertTrue(st._should_auto_skip_removed("spotify:track:bad1", "buffering"))
+            # Second time should NOT skip because the single removal was consumed
+            self.assertFalse(st._should_auto_skip_removed("spotify:track:bad1", "playing"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Secrets & local runtime state (never commit)
+webapi_tokens.json
+webapi_config.json
+soloist_meta.json
+*.env
+.env*
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+*.tmp
