@@ -2620,65 +2620,77 @@ class SpotifyDaemonState:
         vibe_pool: list[dict[str, Any]] = []
 
         if self.webapi.is_authenticated():
-            # 1. Seed artist's tracks via search + other releases for deep cuts
-            for aid, aname in artist_infos[:2]:
-                if aname:
-                    try:
-                        sres = self.webapi.search(f'artist:"{aname}"', limit=10, rich=False)
-                        for t in sres.get("tracks") or []:
-                            u = str(t.get("uri") or "")
-                            if u and u not in seen_uris:
-                                seen_uris.add(u)
-                                artist_pool.append(t)
-                    except Exception:
-                        pass
-                if aid:
-                    try:
-                        albs_data = self.webapi.request(
-                            "GET",
-                            f"/artists/{urllib.parse.quote(aid)}/albums",
-                            {"include_groups": "album,single", "limit": 6},
-                        )
-                        albs = albs_data.get("items") or [] if isinstance(albs_data, dict) else []
-                        for alb in albs[:3]:
-                            alid = alb.get("id") if isinstance(alb, dict) else ""
-                            if not alid:
-                                continue
-                            try:
-                                detail = self.webapi.get_album_details(str(alid))
-                                atracks = detail.get("tracks") or []
-                                random.shuffle(atracks)
-                                for t in atracks[:3]:
-                                    u = str(t.get("uri") or "")
-                                    if u and u not in seen_uris:
-                                        seen_uris.add(u)
-                                        artist_pool.append(t)
-                            except Exception:
-                                pass
-                    except Exception:
-                        pass
+            from concurrent.futures import ThreadPoolExecutor
 
-            # 2. Broader keyword/title search + user's top tracks for radio variety
-            if seed_track.get("name"):
+            def fetch_artist_search(aname: str) -> list[dict[str, Any]]:
+                try:
+                    return list(self.webapi.search(f'artist:"{aname}"', limit=10, rich=False).get("tracks") or [])
+                except Exception:
+                    return []
+
+            def fetch_artist_albums_tracks(aid: str) -> list[dict[str, Any]]:
+                out: list[dict[str, Any]] = []
+                try:
+                    albs_data = self.webapi.request(
+                        "GET",
+                        f"/artists/{urllib.parse.quote(aid)}/albums",
+                        {"include_groups": "album,single", "limit": 4},
+                    )
+                    albs = albs_data.get("items") or [] if isinstance(albs_data, dict) else []
+                    for alb in albs[:2]:
+                        alid = alb.get("id") if isinstance(alb, dict) else ""
+                        if not alid:
+                            continue
+                        try:
+                            detail = self.webapi.get_album_details(str(alid))
+                            atracks = list(detail.get("tracks") or [])
+                            random.shuffle(atracks)
+                            out.extend(atracks[:3])
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                return out
+
+            def fetch_seed_search() -> list[dict[str, Any]]:
+                if not seed_track.get("name"):
+                    return []
                 try:
                     q_seed = f"{seed_track['name']} {artist_infos[0][1]}" if artist_infos else str(seed_track["name"])
-                    sres2 = self.webapi.search(q_seed, limit=10, rich=False)
-                    for t in sres2.get("tracks") or []:
+                    return list(self.webapi.search(q_seed, limit=10, rich=False).get("tracks") or [])
+                except Exception:
+                    return []
+
+            def fetch_top_tracks() -> list[dict[str, Any]]:
+                out: list[dict[str, Any]] = []
+                try:
+                    top_data = self.webapi.request("GET", "/me/top/tracks", {"limit": 20, "time_range": "short_term"})
+                    for raw in (top_data.get("items") or []) if isinstance(top_data, dict) else []:
+                        norm = self.webapi._norm_track(raw)
+                        if norm:
+                            out.append(norm)
+                except Exception:
+                    pass
+                return out
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f_art_search = [pool.submit(fetch_artist_search, aname) for _, aname in artist_infos[:2] if aname]
+                f_art_albs = [pool.submit(fetch_artist_albums_tracks, aid) for aid, _ in artist_infos[:1] if aid]
+                f_seed_search = pool.submit(fetch_seed_search)
+                f_top = pool.submit(fetch_top_tracks)
+
+                for fut in f_art_search + f_art_albs:
+                    for t in fut.result():
+                        u = str(t.get("uri") or "")
+                        if u and u not in seen_uris:
+                            seen_uris.add(u)
+                            artist_pool.append(t)
+                for fut in (f_seed_search, f_top):
+                    for t in fut.result():
                         u = str(t.get("uri") or "")
                         if u and u not in seen_uris:
                             seen_uris.add(u)
                             vibe_pool.append(t)
-                except Exception:
-                    pass
-            try:
-                top_data = self.webapi.request("GET", "/me/top/tracks", {"limit": 20, "time_range": "short_term"})
-                for raw in (top_data.get("items") or []) if isinstance(top_data, dict) else []:
-                    norm = self.webapi._norm_track(raw)
-                    if norm and norm["uri"] not in seen_uris:
-                        seen_uris.add(norm["uri"])
-                        vibe_pool.append(norm)
-            except Exception:
-                pass
 
         random.shuffle(artist_pool)
         random.shuffle(vibe_pool)
@@ -2696,8 +2708,8 @@ class SpotifyDaemonState:
                 vi += 1
 
         radio_tracks = [seed_track, *mixed]
-        seed_track["coverPath"] = self.covers.resolve(seed_track.get("coverUrl"), wait=True)
-        self.enrich_covers(radio_tracks, wait_first=4)
+        seed_track["coverPath"] = self.covers.resolve(seed_track.get("coverUrl"), wait=False)
+        self.enrich_covers(radio_tracks, wait_first=0)
 
         # Start playing the seed track immediately and queue the radio mix in background
         self.play(uri=seed_uri, album_uri=str(seed_track.get("albumUri") or "") or None)

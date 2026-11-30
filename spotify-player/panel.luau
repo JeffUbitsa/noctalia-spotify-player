@@ -102,6 +102,7 @@ local loadLiked
 local loadPlaylistTracks
 local runSearch
 local loadQueue
+local startTrackRadio
 
 local function tr(key: string, subst: { [string]: any }?): string
   return noctalia.tr(key, subst)
@@ -355,47 +356,6 @@ local function toggleLikeTrack(uriOrId: string?, trackName: string?)
         end
       end
     end
-  end)
-end
-
-local function startTrackRadio(track: { [string]: any })
-  local u = normalizeTrackUri(track.uri or track.id)
-  if u == "" then
-    return
-  end
-  if activeBackend() == "none" then
-    noctalia.notifyError(tr("title"), tr("launcher.not_connected"))
-    return
-  end
-  if activeView ~= "radio" then
-    radioReturnView = activeView
-  end
-  activeView = "radio"
-  radioViewData = { seed = track, tracks = {} }
-  radioLoading = true
-  contentError = ""
-  updateTickMode()
-  render()
-  common.httpPostJson("/api/radio/track", {
-    uri = u,
-    name = tostring(track.name or track.title or ""),
-    artists = tostring(track.artists or track.artist or ""),
-  }, function(data, err)
-    radioLoading = false
-    if err ~= nil or type(data) ~= "table" then
-      contentError = tostring(err or "Failed to start Track Radio")
-      noctalia.notifyError(tr("title"), contentError)
-      render()
-      return
-    end
-    radioViewData = data
-    checkLikedTracks(data.tracks or {})
-    if hasUncachedCovers(data.tracks or {}) then
-      scheduleCoverRefresh()
-    end
-    local seedTitle = type(data.seed) == "table" and tostring(data.seed.name or "") or tostring(track.name or track.title or "")
-    noctalia.notify(tr("radio.started"), seedTitle)
-    render()
   end)
 end
 
@@ -845,6 +805,47 @@ local function openAlbum(album: { [string]: any }, returnView: string)
     if hasUncachedCovers(data.tracks or {}) then
       scheduleCoverRefresh()
     end
+    render()
+  end)
+end
+
+startTrackRadio = function(track: { [string]: any })
+  local u = normalizeTrackUri(track.uri or track.id)
+  if u == "" then
+    return
+  end
+  if activeBackend() == "none" then
+    noctalia.notifyError(tr("title"), tr("launcher.not_connected"))
+    return
+  end
+  if activeView ~= "radio" then
+    radioReturnView = activeView
+  end
+  activeView = "radio"
+  radioViewData = { seed = track, tracks = {} }
+  radioLoading = true
+  contentError = ""
+  updateTickMode()
+  render()
+  common.httpPostJson("/api/radio/track", {
+    uri = u,
+    name = tostring(track.name or track.title or ""),
+    artists = tostring(track.artists or track.artist or ""),
+  }, function(data, err)
+    radioLoading = false
+    if err ~= nil or type(data) ~= "table" then
+      contentError = tostring(err or "Failed to start Track Radio")
+      noctalia.notifyError(tr("title"), contentError)
+      render()
+      return
+    end
+    radioViewData = data
+    checkLikedTracks(data.tracks or {})
+    if hasUncachedCovers(data.tracks or {}) then
+      scheduleCoverRefresh()
+    end
+    local seedTitle = type(data.seed) == "table" and tostring(data.seed.name or "") or tostring(track.name or track.title or "")
+    noctalia.notify(tr("radio.started"), seedTitle)
     render()
   end)
 end
