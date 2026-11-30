@@ -302,9 +302,19 @@
       case "volume":
         Spicetify.Player.setVolume(Math.max(0, Math.min(1, Number(params?.volume ?? 1))));
         return { ok: true };
-      case "shuffle":
-        Spicetify.Player.setShuffle(Boolean(params?.enabled));
-        return { ok: true };
+      case "shuffle": {
+        const mode = String(params?.mode || (params?.enabled ? "on" : "off")).toLowerCase();
+        const enabled = mode === "on" || mode === "smart";
+        Spicetify.Player.setShuffle(enabled);
+        try {
+          if (Spicetify.Platform?.PlayerAPI?.setOptions) {
+            await Spicetify.Platform.PlayerAPI.setOptions({
+              modes: { context_enhancement: mode === "smart" ? "RECOMMENDATION" : "NONE" },
+            });
+          }
+        } catch {}
+        return { ok: true, mode };
+      }
       case "repeat": {
         const map = { None: 0, Playlist: 1, Track: 2 };
         Spicetify.Player.setRepeat(map[params?.mode] ?? 0);

@@ -36,6 +36,10 @@ local artistLoading = false
 local albumViewData = nil -- { album, tracks }
 local albumLoading = false
 local albumReturnView = "search"
+local radioViewData = nil -- { seed, tracks }
+local radioLoading = false
+local radioReturnView = "liked"
+local likedDirty = false
 
 local queueCurrent = nil
 local queueItems = {}
@@ -51,7 +55,7 @@ local remotePlayer = nil
 -- Playback control state (cached from MPRIS / daemon)
 local volumePct = 100
 local lastNonZeroVolumePct = 80
-local shuffleEnabled = false
+local shuffleMode = "off" -- "off" | "on" | "smart"
 local loopMode = "None" -- "None" | "Playlist" | "Track"
 local seekDraftMs = nil
 local seekLockUntilMs = 0
@@ -114,21 +118,33 @@ local function activeBackend(): string
   return "none"
 end
 
+local function applyRemoteControls(data: any)
+  if type(data) ~= "table" or data.active ~= true then
+    return
+  end
+  if volumeDraftPct == nil and type(data.volume) == "number" then
+    volumePct = math.clamp(math.floor(data.volume * 100 + 0.5), 0, 100)
+    if volumePct > 0 then
+      lastNonZeroVolumePct = volumePct
+    end
+  end
+  if type(data.shuffleMode) == "string" and (data.shuffleMode == "off" or data.shuffleMode == "on" or data.shuffleMode == "smart") then
+    shuffleMode = data.shuffleMode
+  elseif type(data.shuffle) == "boolean" then
+    shuffleMode = data.shuffle and "on" or "off"
+  end
+  if type(data.loop) == "string" then
+    loopMode = data.loop
+  end
+end
+
 local function refreshRemotePlayer(force: boolean?)
   local url = force and "/api/now-playing?force=1" or "/api/now-playing"
   common.httpGetJson(url, function(data, err)
     if err == nil and type(data) == "table" then
       data.fetchedAtMs = noctalia.nowMs()
       remotePlayer = data
-      if volumeDraftPct == nil and type(data.volume) == "number" and data.active == true then
-        volumePct = math.clamp(math.floor(data.volume * 100 + 0.5), 0, 100)
-      end
-      if data.active == true then
-        shuffleEnabled = data.shuffle == true
-        if type(data.loop) == "string" then
-          loopMode = data.loop
-        end
-      end
+      applyRemoteControls(data)
       render()
     end
   end)
@@ -332,8 +348,82 @@ local function toggleLikeTrack(uriOrId: string?, trackName: string?)
       end
     else
       noctalia.notify(nextSaved and tr("tracks.liked") or tr("tracks.unliked"), tostring(trackName or ""))
+      if nextSaved then
+        likedDirty = true
+        if activeView == "liked" then
+          loadLiked(false)
+        end
+      end
     end
   end)
+end
+
+local function startTrackRadio(track: { [string]: any })
+  local u = normalizeTrackUri(track.uri or track.id)
+  if u == "" then
+    return
+  end
+  if activeBackend() == "none" then
+    noctalia.notifyError(tr("title"), tr("launcher.not_connected"))
+    return
+  end
+  if activeView ~= "radio" then
+    radioReturnView = activeView
+  end
+  activeView = "radio"
+  radioViewData = { seed = track, tracks = {} }
+  radioLoading = true
+  contentError = ""
+  updateTickMode()
+  render()
+  common.httpPostJson("/api/radio/track", {
+    uri = u,
+    name = tostring(track.name or track.title or ""),
+    artists = tostring(track.artists or track.artist or ""),
+  }, function(data, err)
+    radioLoading = false
+    if err ~= nil or type(data) ~= "table" then
+      contentError = tostring(err or "Failed to start Track Radio")
+      noctalia.notifyError(tr("title"), contentError)
+      render()
+      return
+    end
+    radioViewData = data
+    checkLikedTracks(data.tracks or {})
+    if hasUncachedCovers(data.tracks or {}) then
+      scheduleCoverRefresh()
+    end
+    local seedTitle = type(data.seed) == "table" and tostring(data.seed.name or "") or tostring(track.name or track.title or "")
+    noctalia.notify(tr("radio.started"), seedTitle)
+    render()
+  end)
+end
+
+local function togglePlayPause()
+  local cur = common.currentPlayer(remotePlayer)
+  local hasTrack = type(cur) == "table" and tostring(cur.title or "") ~= ""
+  local playing = hasTrack and cur.status == "Playing"
+  local livePosMs = hasTrack and effectivePositionMs(cur) or 0
+  if type(remotePlayer) == "table" and remotePlayer.active == true then
+    remotePlayer.positionMs = livePosMs
+    remotePlayer.fetchedAtMs = noctalia.nowMs()
+    remotePlayer.isPlaying = not playing
+    remotePlayer.status = remotePlayer.isPlaying and "Playing" or "Paused"
+    render()
+  end
+  sendPlayerAction({ action = "toggle" })
+end
+
+local function skipPrevious()
+  seekDraftMs = nil
+  seekLockUntilMs = 0
+  sendPlayerAction({ action = "previous" })
+end
+
+local function skipNext()
+  seekDraftMs = nil
+  seekLockUntilMs = 0
+  sendPlayerAction({ action = "next" })
 end
 
 local function enqueueTrack(track: { [string]: any })
@@ -431,6 +521,9 @@ local function refreshUncachedCoversInPlace()
   if type(albumViewData) == "table" then
     collectUncachedUrls(albumViewData.tracks or {}, urls, seen)
   end
+  if type(radioViewData) == "table" then
+    collectUncachedUrls(radioViewData.tracks or {}, urls, seen)
+  end
   if #urls == 0 then
     return
   end
@@ -475,6 +568,11 @@ local function refreshUncachedCoversInPlace()
         changed = true
       end
     end
+    if type(radioViewData) == "table" then
+      if applyResolvedCovers(radioViewData.tracks or {}, paths) then
+        changed = true
+      end
+    end
     if selectedPlaylist ~= nil and type(selectedPlaylist.coverUrl) == "string" and paths[selectedPlaylist.coverUrl] then
       trackListCover = paths[selectedPlaylist.coverUrl]
       trackListRev += 1
@@ -497,11 +595,11 @@ local function syncStatusAndData(autoOpenSetup: boolean)
     if err == nil and type(data) == "table" and data.ok then
       daemonUp = true
       daemonStatus = data
-      if type(data.mpris) == "table" then
+      if type(data.mpris) == "table" and data.mpris.running == true then
         if volumeDraftPct == nil and type(data.mpris.volume) == "number" then
           volumePct = math.clamp(math.floor(data.mpris.volume * 100 + 0.5), 0, 100)
         end
-        shuffleEnabled = data.mpris.shuffle == true
+        shuffleMode = data.mpris.shuffle == true and "on" or "off"
         if type(data.mpris.loop) == "string" then
           loopMode = data.mpris.loop
         end
@@ -557,6 +655,7 @@ loadLiked = function(append: boolean)
   end
   local offset = append and trackListOffset or 0
   if not append then
+    likedDirty = false
     trackList = {}
     trackListTitle = tr("nav.liked")
     trackListContextUri = ""
@@ -994,6 +1093,17 @@ local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: 
       end,
     }),
     ui.button({
+      key = `rbtn-{idx}-{uri}`,
+      glyph = "radio",
+      glyphSize = 15,
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = tr("tracks.radio"),
+      onClick = function()
+        startTrackRadio(track)
+      end,
+    }),
+    ui.button({
       key = `qbtn-{idx}-{uri}`,
       glyph = "playlist-add",
       glyphSize = 15,
@@ -1008,6 +1118,7 @@ local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: 
           items = {
             { id = "play", label = tr("menu.play") },
             { id = "like", label = liked and tr("tracks.unlike") or tr("tracks.like") },
+            { id = "radio", label = tr("tracks.radio") },
             { id = "queue", label = tr("menu.queue") },
             { kind = "separator" },
             { id = "copy_uri", label = tr("menu.copy_uri") },
@@ -1471,6 +1582,76 @@ local function buildAlbumView(playingTrackId: string)
     header,
     ui.separator({ color = "outline_variant", spacing = 2 }),
     ui.scroll({ key = `album-scroll-{tostring(album.id or "")}`, flexGrow = 1, gap = TRACK_ROW_GAP, align = "stretch" }, rows),
+  })
+end
+
+local function buildRadioView(playingTrackId: string)
+  local seed = type(radioViewData) == "table" and radioViewData.seed or {}
+  local tracks = type(radioViewData) == "table" and radioViewData.tracks or {}
+  local seedName = tostring(seed.name or seed.title or "")
+  local seedArtist = tostring(seed.artists or seed.artist or "")
+  local subtitle = tr("radio.subtitle", { track = seedName ~= "" and seedName or "..." })
+  if seedArtist ~= "" then
+    subtitle ..= ` · {seedArtist}`
+  end
+
+  local header = ui.row({ gap = 12, align = "center" }, {
+    ui.button({
+      key = "radio-back",
+      glyph = "chevron-left",
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = tr("common.back"),
+      onClick = function()
+        activeView = radioReturnView
+        render()
+      end,
+    }),
+    coverThumb(seed.coverPath, 54, "radio", 10),
+    ui.column({ flexGrow = 1, gap = 3, align = "stretch" }, {
+      ui.label({
+        text = tr("radio.title"),
+        fontSize = 18,
+        fontWeight = "bold",
+        color = "on_surface",
+        maxLines = 1,
+      }),
+      ui.label({
+        text = subtitle,
+        fontSize = 12,
+        color = "on_surface_variant",
+        maxLines = 1,
+      }),
+    }),
+    ui.button({
+      key = "radio-refresh",
+      text = tr("tracks.play_all"),
+      glyph = "radio",
+      variant = "primary",
+      controlSize = "sm",
+      onClick = function()
+        startTrackRadio(seed)
+      end,
+    }),
+  })
+
+  local rows = {}
+  if contentError ~= "" then
+    table.insert(rows, ui.label({ text = contentError, color = "error", fontSize = 13 }))
+  elseif radioLoading and #tracks == 0 then
+    table.insert(rows, ui.label({ text = tr("common.loading"), color = "on_surface_variant", fontSize = 13 }))
+  elseif #tracks == 0 then
+    table.insert(rows, ui.label({ text = tr("tracks.empty"), color = "on_surface_variant", fontSize = 13 }))
+  else
+    for i, t in ipairs(tracks) do
+      table.insert(rows, buildTrackRow(t, i, nil, playingTrackId))
+    end
+  end
+
+  return ui.column({ flexGrow = 1, gap = 10, align = "stretch" }, {
+    header,
+    ui.separator({ color = "outline_variant", spacing = 2 }),
+    ui.scroll({ key = `radio-scroll-{tostring(seed.id or seed.uri or "")}`, flexGrow = 1, gap = TRACK_ROW_GAP, align = "stretch" }, rows),
   })
 end
 
@@ -2142,14 +2323,28 @@ local function buildNowPlayingBar(cur: any)
     ui.column({ flexGrow = 1, gap = 4, align = "stretch" }, {
       ui.row({ gap = 6, align = "center", justify = "center" }, {
         ui.button({
-          key = `ctl-shuf-{if shuffleEnabled then "1" else "0"}`,
-          glyph = "arrows-shuffle",
+          key = `ctl-shuf-{shuffleMode}`,
+          glyph = if shuffleMode == "smart" then "sparkles" else "arrows-shuffle",
           glyphSize = 15,
-          variant = shuffleEnabled and "secondary" or "ghost",
+          variant = if shuffleMode == "smart" then "primary" elseif shuffleMode == "on" then "secondary" else "ghost",
           controlSize = "sm",
+          tooltip = if shuffleMode == "smart"
+            then tr("player.shuffle_smart")
+            elseif shuffleMode == "on" then tr("player.shuffle_on")
+            else tr("player.shuffle_off"),
           onClick = function()
-            shuffleEnabled = not shuffleEnabled
-            sendPlayerAction({ action = "shuffle", enabled = shuffleEnabled })
+            if shuffleMode == "off" then
+              shuffleMode = "on"
+            elseif shuffleMode == "on" then
+              shuffleMode = "smart"
+            else
+              shuffleMode = "off"
+            end
+            if type(remotePlayer) == "table" and remotePlayer.active == true then
+              remotePlayer.shuffle = shuffleMode ~= "off"
+              remotePlayer.shuffleMode = shuffleMode
+            end
+            sendPlayerAction({ action = "shuffle", mode = shuffleMode, enabled = shuffleMode ~= "off" })
             render()
           end,
         }),
@@ -2160,9 +2355,7 @@ local function buildNowPlayingBar(cur: any)
           variant = "ghost",
           controlSize = "sm",
           onClick = function()
-            seekDraftMs = nil
-            seekLockUntilMs = 0
-            sendPlayerAction({ action = "previous" })
+            skipPrevious()
           end,
         }),
         ui.button({
@@ -2172,15 +2365,7 @@ local function buildNowPlayingBar(cur: any)
           variant = "primary",
           controlSize = "sm",
           onClick = function()
-            -- Optimistic instant flip so UI reacts at 0ms while Soloist WS confirms
-            if type(remotePlayer) == "table" and remotePlayer.active == true then
-              remotePlayer.positionMs = livePosMs
-              remotePlayer.fetchedAtMs = noctalia.nowMs()
-              remotePlayer.isPlaying = not playing
-              remotePlayer.status = remotePlayer.isPlaying and "Playing" or "Paused"
-              render()
-            end
-            sendPlayerAction({ action = "toggle" })
+            togglePlayPause()
           end,
         }),
         ui.button({
@@ -2190,17 +2375,19 @@ local function buildNowPlayingBar(cur: any)
           variant = "ghost",
           controlSize = "sm",
           onClick = function()
-            seekDraftMs = nil
-            seekLockUntilMs = 0
-            sendPlayerAction({ action = "next" })
+            skipNext()
           end,
         }),
         ui.button({
           key = `ctl-rep-{loopMode}`,
           glyph = repeatGlyph,
           glyphSize = 15,
-          variant = repeatActive and "secondary" or "ghost",
+          variant = if loopMode == "Track" then "primary" elseif repeatActive then "secondary" else "ghost",
           controlSize = "sm",
+          tooltip = if loopMode == "Track"
+            then tr("player.repeat_track")
+            elseif loopMode == "Playlist" then tr("player.repeat_playlist")
+            else tr("player.repeat_off"),
           onClick = function()
             if loopMode == "None" then
               loopMode = "Playlist"
@@ -2208,6 +2395,9 @@ local function buildNowPlayingBar(cur: any)
               loopMode = "Track"
             else
               loopMode = "None"
+            end
+            if type(remotePlayer) == "table" and remotePlayer.active == true then
+              remotePlayer.loop = loopMode
             end
             sendPlayerAction({ action = "loop", mode = loopMode })
             render()
@@ -2260,8 +2450,28 @@ local function buildNowPlayingBar(cur: any)
 
     -- Right: 2-row stack so quick toggles and the full-width volume slider
     -- align cleanly with the center transport/seek rows and never overflow.
-    ui.column({ width = 185, gap = 4, align = "stretch" }, {
+    ui.column({ width = 212, gap = 4, align = "stretch" }, {
       ui.row({ gap = 4, align = "center", justify = "end" }, {
+        ui.button({
+          key = `quick-rad-{if activeView == "radio" then "1" else "0"}`,
+          glyph = "radio",
+          glyphSize = 15,
+          variant = activeView == "radio" and "secondary" or "ghost",
+          controlSize = "sm",
+          enabled = hasTrack and curTrackId ~= "",
+          tooltip = tr("tracks.radio"),
+          onClick = function()
+            if hasTrack and curTrackId ~= "" then
+              startTrackRadio({
+                id = curTrackId,
+                uri = `spotify:track:{curTrackId}`,
+                name = title,
+                artists = artist,
+                coverPath = coverPath,
+              })
+            end
+          end,
+        }),
         ui.button({
           key = `quick-lyr-{if activeView == "lyrics" then "1" else "0"}`,
           glyph = "microphone-2",
@@ -2411,6 +2621,8 @@ render = function()
     mainBody = buildArtistView(playingTrackId)
   elseif activeView == "album" then
     mainBody = buildAlbumView(playingTrackId)
+  elseif activeView == "radio" then
+    mainBody = buildRadioView(playingTrackId)
   elseif activeView == "queue" then
     mainBody = buildQueueView(playingTrackId)
   elseif activeView == "lyrics" then
@@ -2468,15 +2680,7 @@ noctalia.state.watch("remote_player", function(value)
       end
     end
     remotePlayer = value
-    if value.active == true then
-      if volumeDraftPct == nil and type(value.volume) == "number" then
-        volumePct = math.clamp(math.floor(value.volume * 100 + 0.5), 0, 100)
-      end
-      shuffleEnabled = value.shuffle == true
-      if type(value.loop) == "string" then
-        loopMode = value.loop
-      end
-    end
+    applyRemoteControls(value)
     render()
   end
 end)
@@ -2508,6 +2712,8 @@ function onTrackMenuAction(actionId: string, context: string)
     playTrack(uri, entry.contextUri, tostring(entry.track.albumUri or ""))
   elseif actionId == "like" then
     toggleLikeTrack(uri ~= "" and uri or tostring(entry.track.id or ""), tostring(entry.track.name or ""))
+  elseif actionId == "radio" then
+    startTrackRadio(entry.track)
   elseif actionId == "queue" then
     enqueueTrack(entry.track)
   elseif actionId == "copy_uri" and uri ~= "" then
@@ -2552,8 +2758,10 @@ function onOpen(context: string?)
     daemonUp = cachedStatus.ok == true
   end
   local cachedRemote = noctalia.state.get("remote_player")
+  volumeDraftPct = nil
   if type(cachedRemote) == "table" then
     remotePlayer = cachedRemote
+    applyRemoteControls(cachedRemote)
   end
 
   local ctx = noctalia.string.trim(context or "")
@@ -2564,12 +2772,32 @@ function onOpen(context: string?)
   panel.setWantsSecondTicks(true)
   updateTickMode()
   syncStatusAndData(ctx == "")
+  if activeView == "liked" and likedDirty and activeBackend() ~= "none" then
+    loadLiked(false)
+  end
   refreshRemotePlayer(false)
   local openCur = common.currentPlayer(remotePlayer)
   if openCur ~= nil and tostring(openCur.trackId or "") ~= "" then
     checkLikedUris({ tostring(openCur.trackId) })
   end
   render()
+end
+
+function onKey(chord: string, pressed: boolean)
+  if not pressed then
+    return
+  end
+  local norm = common.normalizeKeyChord(chord)
+  if norm == "" then
+    return
+  end
+  if norm == common.keyPlayPause() then
+    togglePlayPause()
+  elseif norm == common.keyPrevTrack() then
+    skipPrevious()
+  elseif norm == common.keyNextTrack() then
+    skipNext()
+  end
 end
 
 function onClose()

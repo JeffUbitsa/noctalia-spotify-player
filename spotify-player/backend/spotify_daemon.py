@@ -58,6 +58,7 @@ SPOTIFY_SCOPES = " ".join([
     "playlist-read-collaborative",
     "user-library-read",
     "user-library-modify",
+    "user-top-read",
 ])
 MPRIS_BUS = "org.mpris.MediaPlayer2.spotify"
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
@@ -279,8 +280,32 @@ class SoloistWsClient:
         self._device_name = ""
         self._snapshot: dict[str, Any] = {}
         self._snapshot_mono = 0.0
+        self._smart_shuffle = False
         self._thread: threading.Thread | None = None
         self.on_track_loading: Any = None
+        self.on_track_started: Any = None
+
+    def set_smart_shuffle(self, enabled: bool) -> None:
+        with self._lock:
+            self._smart_shuffle = bool(enabled)
+
+    def is_smart_shuffle(self) -> bool:
+        with self._lock:
+            return self._smart_shuffle
+
+    def _parse_options_locked(self, opts: dict[str, Any]) -> tuple[bool, str, str]:
+        shuf = bool(opts.get("shuffle"))
+        modes = opts.get("modes") if isinstance(opts.get("modes"), dict) else {}
+        ctx_enh = str(modes.get("context_enhancement") or "NONE").upper()
+        native_smart = ctx_enh in ("RECOMMENDATION", "SMART_SHUFFLE")
+        if not shuf:
+            self._smart_shuffle = False
+        elif native_smart:
+            self._smart_shuffle = True
+        shuf_mode = "smart" if (shuf and (native_smart or self._smart_shuffle)) else ("on" if shuf else "off")
+        repeat_map = {"off": "None", "context": "Playlist", "track": "Track"}
+        loop = repeat_map.get(str(opts.get("repeat", "off")).lower(), "None")
+        return shuf, shuf_mode, loop
 
     def start(self) -> None:
         with self._lock:
@@ -512,6 +537,22 @@ class SoloistWsClient:
                     self.events.publish("now_playing", snap)
             return
 
+        if mtype == "options_changed":
+            opts = msg.get("options") if isinstance(msg.get("options"), dict) else msg
+            if isinstance(opts, dict):
+                with self._lock:
+                    if self._snapshot:
+                        shuf, shuf_mode, loop_mode = self._parse_options_locked(opts)
+                        self._snapshot["shuffle"] = shuf
+                        self._snapshot["shuffleMode"] = shuf_mode
+                        self._snapshot["loop"] = loop_mode
+                        snap = self._project_locked()
+                    else:
+                        snap = None
+                if snap is not None:
+                    self.events.publish("now_playing", snap)
+            return
+
         if mtype == "position_sync":
             pos_obj = msg.get("position") if isinstance(msg.get("position"), dict) else msg
             if isinstance(pos_obj, dict) and "position_ms" in pos_obj:
@@ -628,7 +669,6 @@ class SoloistWsClient:
             pos_speed = float(pos_obj.get("speed") or 0.0)
             is_playing = status_raw == "playing" or pos_speed > 0
             opts = msg.get("options") if isinstance(msg.get("options"), dict) else {}
-            repeat_map = {"off": "None", "context": "Playlist", "track": "Track"}
             uri = str(item.get("uri") or "")
             # Auto-skip tracks the user removed from queue the instant Soloist starts loading them
             if uri and callable(self.on_track_loading):
@@ -641,10 +681,13 @@ class SoloistWsClient:
             vol = float(msg.get("volume", 85)) / 100.0
             cover_path = self.covers.resolve(cover_url, wait=False, on_ready=self._on_cover_ready)
 
+            prev_uri = ""
             with self._lock:
                 dev_name = self._device_name or "Noctalia"
-                prev = self._snapshot if self._snapshot.get("uri") == uri else {}
+                prev_uri = str(self._snapshot.get("uri") or "")
+                prev = self._snapshot if prev_uri == uri else {}
                 prev_proj = self._project_locked() if prev else None
+                shuf, shuf_mode, loop_mode = self._parse_options_locked(opts)
                 artists_str = ", ".join(artist_names) or str(prev.get("artists") or "")
                 eff_duration = duration_ms if duration_ms > 0 else int(prev.get("durationMs") or 0)
                 eff_cover_url = cover_url or str(prev.get("coverUrl") or "")
@@ -672,8 +715,9 @@ class SoloistWsClient:
                     "coverUrl": eff_cover_url,
                     "coverPath": eff_cover_path,
                     "volume": max(0.0, min(1.0, vol)),
-                    "shuffle": bool(opts.get("shuffle")),
-                    "loop": repeat_map.get(str(opts.get("repeat", "off")).lower(), "None"),
+                    "shuffle": shuf,
+                    "shuffleMode": shuf_mode,
+                    "loop": loop_mode,
                     "deviceName": dev_name,
                     "deviceType": "Speaker",
                     "source": "soloist",
@@ -681,6 +725,12 @@ class SoloistWsClient:
                 self._is_active = is_active
                 self._snapshot = snap
                 self._snapshot_mono = time.monotonic()
+
+            if uri and uri != prev_uri and callable(self.on_track_started):
+                try:
+                    self.on_track_started(uri, artists_str)
+                except Exception:
+                    pass
 
             if status_raw != "buffering":
                 self.events.publish("now_playing", snap)
@@ -2060,8 +2110,13 @@ class SpotifyDaemonState:
         self._removed_queue_uris: dict[str, int] = {}
         self._last_auto_skip_uri = ""
         self._last_auto_skip_ts = 0.0
+        self._smart_lock = threading.Lock()
+        self._smart_seen_uris: set[str] = set()
+        self._smart_tracks_counter = 0
+        self._smart_injecting = False
 
         self.soloist.ws.on_track_loading = self._should_auto_skip_removed
+        self.soloist.ws.on_track_started = self._on_track_started_smart_shuffle
 
         self.maybe_autostart_soloist()
         if port > 0:
@@ -2367,6 +2422,102 @@ class SpotifyDaemonState:
                 self._removed_queue_uris[uri] = cnt - 1
             return True
 
+    def _on_track_started_smart_shuffle(self, uri: str, artists: str) -> None:
+        if not self.soloist.ws.is_smart_shuffle():
+            return
+        with self._smart_lock:
+            self._smart_seen_uris.add(uri)
+            self._smart_tracks_counter += 1
+            should_inject = self._smart_tracks_counter >= 3
+            if should_inject:
+                self._smart_tracks_counter = 0
+        if should_inject:
+            self._trigger_smart_shuffle_async(count=2)
+
+    def _trigger_smart_shuffle_async(self, count: int = 3) -> None:
+        if not self.webapi.is_authenticated():
+            return
+        with self._smart_lock:
+            if self._smart_injecting:
+                return
+            self._smart_injecting = True
+        threading.Thread(
+            target=self._inject_smart_shuffle_worker,
+            args=(count,),
+            daemon=True,
+            name="smart-shuffle",
+        ).start()
+
+    def _inject_smart_shuffle_worker(self, count: int) -> None:
+        import random
+        try:
+            snap = self.soloist.ws.get_snapshot() or self.get_now_playing(force=False)
+            cur_uri = str(snap.get("uri") or "")
+            artists_raw = str(snap.get("artists") or "")
+            primary_artist = artists_raw.split(",")[0].strip() if artists_raw else ""
+
+            exclude: set[str] = set()
+            if cur_uri:
+                exclude.add(cur_uri)
+            with self._smart_lock:
+                exclude.update(self._smart_seen_uris)
+            try:
+                qdata = self.webapi.get_queue()
+                for item in qdata.get("queue") or []:
+                    u = str(item.get("uri") or "")
+                    if u:
+                        exclude.add(u)
+            except Exception:
+                pass
+
+            candidates: list[str] = []
+            # 1. Tracks by the current track's artist (matches active mood/vibe)
+            if primary_artist:
+                try:
+                    res = self.webapi.search(f'artist:"{primary_artist}"', limit=10, rich=False)
+                    for t in res.get("tracks") or []:
+                        u = str(t.get("uri") or "")
+                        if u and u not in exclude and u not in candidates:
+                            candidates.append(u)
+                except Exception:
+                    pass
+            # 2. Personalized top tracks from the user's listening taste
+            try:
+                top_data = self.webapi.request("GET", "/me/top/tracks", {"limit": 20, "time_range": "short_term"})
+                for raw in (top_data.get("items") or []) if isinstance(top_data, dict) else []:
+                    u = str(raw.get("uri") or "") if isinstance(raw, dict) else ""
+                    if u and u not in exclude and u not in candidates:
+                        candidates.append(u)
+            except Exception:
+                pass
+            # 3. Fallback to medium_term top tracks if short_term pool is small
+            if len(candidates) < count:
+                try:
+                    top_data = self.webapi.request("GET", "/me/top/tracks", {"limit": 20, "time_range": "medium_term"})
+                    for raw in (top_data.get("items") or []) if isinstance(top_data, dict) else []:
+                        u = str(raw.get("uri") or "") if isinstance(raw, dict) else ""
+                        if u and u not in exclude and u not in candidates:
+                            candidates.append(u)
+                except Exception:
+                    pass
+
+            if not candidates:
+                return
+            random.shuffle(candidates)
+            picked = candidates[: max(1, count)]
+            for u in picked:
+                if not self.soloist.ws.is_smart_shuffle():
+                    break
+                try:
+                    self.add_to_queue(u)
+                    with self._smart_lock:
+                        self._smart_seen_uris.add(u)
+                except Exception:
+                    pass
+        finally:
+            with self._smart_lock:
+                self._smart_injecting = False
+
     def search(self, query: str, limit: int = 10, wait_covers: int = 0, rich: bool = False) -> dict[str, Any]:
         backend = self.active_backend()
         artists: list[dict[str, Any]] = []
@@ -2408,6 +2559,153 @@ class SpotifyDaemonState:
             alb["coverPath"] = self.covers.resolve(alb.get("coverUrl"), wait=True)
         self.enrich_covers(res.get("tracks") or [])
         return res
+
+    def _enqueue_radio_tracks_async(self, uris: list[str]) -> None:
+        def worker() -> None:
+            time.sleep(0.35)
+            for u in uris:
+                try:
+                    self.add_to_queue(u)
+                    time.sleep(0.08)
+                except Exception:
+                    pass
+        threading.Thread(target=worker, daemon=True, name="track-radio-queue").start()
+
+    def start_track_radio(
+        self,
+        uri: str,
+        seed_name: str = "",
+        seed_artists: str = "",
+    ) -> dict[str, Any]:
+        import random
+        seed_uri = SpotifyWebApiClient._normalize_track_uri(uri)
+        if not seed_uri or not seed_uri.startswith("spotify:track:"):
+            raise RuntimeError("Invalid Spotify track URI for Track Radio.")
+        seed_id = SpotifyWebApiClient._extract_track_id(seed_uri)
+
+        seed_track: dict[str, Any] = {
+            "id": seed_id,
+            "uri": seed_uri,
+            "name": seed_name,
+            "artists": seed_artists,
+            "album": "",
+            "albumUri": "",
+            "durationMs": 0,
+            "coverUrl": "",
+            "coverPath": "",
+        }
+        artist_infos: list[tuple[str, str]] = []
+
+        if self.webapi.is_authenticated():
+            try:
+                raw_seed = self.webapi.request("GET", f"/tracks/{urllib.parse.quote(seed_id)}")
+                if isinstance(raw_seed, dict):
+                    norm = self.webapi._norm_track(raw_seed)
+                    if norm:
+                        seed_track = norm
+                    for a in raw_seed.get("artists") or []:
+                        if isinstance(a, dict) and a.get("name"):
+                            artist_infos.append((str(a.get("id") or ""), str(a.get("name") or "")))
+            except Exception:
+                pass
+
+        if not artist_infos and seed_track.get("artists"):
+            for part in str(seed_track["artists"]).split(","):
+                p = part.strip()
+                if p:
+                    artist_infos.append(("", p))
+
+        seen_uris: set[str] = {seed_uri}
+        artist_pool: list[dict[str, Any]] = []
+        vibe_pool: list[dict[str, Any]] = []
+
+        if self.webapi.is_authenticated():
+            # 1. Seed artist's tracks via search + other releases for deep cuts
+            for aid, aname in artist_infos[:2]:
+                if aname:
+                    try:
+                        sres = self.webapi.search(f'artist:"{aname}"', limit=10, rich=False)
+                        for t in sres.get("tracks") or []:
+                            u = str(t.get("uri") or "")
+                            if u and u not in seen_uris:
+                                seen_uris.add(u)
+                                artist_pool.append(t)
+                    except Exception:
+                        pass
+                if aid:
+                    try:
+                        albs_data = self.webapi.request(
+                            "GET",
+                            f"/artists/{urllib.parse.quote(aid)}/albums",
+                            {"include_groups": "album,single", "limit": 6},
+                        )
+                        albs = albs_data.get("items") or [] if isinstance(albs_data, dict) else []
+                        for alb in albs[:3]:
+                            alid = alb.get("id") if isinstance(alb, dict) else ""
+                            if not alid:
+                                continue
+                            try:
+                                detail = self.webapi.get_album_details(str(alid))
+                                atracks = detail.get("tracks") or []
+                                random.shuffle(atracks)
+                                for t in atracks[:3]:
+                                    u = str(t.get("uri") or "")
+                                    if u and u not in seen_uris:
+                                        seen_uris.add(u)
+                                        artist_pool.append(t)
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+            # 2. Broader keyword/title search + user's top tracks for radio variety
+            if seed_track.get("name"):
+                try:
+                    q_seed = f"{seed_track['name']} {artist_infos[0][1]}" if artist_infos else str(seed_track["name"])
+                    sres2 = self.webapi.search(q_seed, limit=10, rich=False)
+                    for t in sres2.get("tracks") or []:
+                        u = str(t.get("uri") or "")
+                        if u and u not in seen_uris:
+                            seen_uris.add(u)
+                            vibe_pool.append(t)
+                except Exception:
+                    pass
+            try:
+                top_data = self.webapi.request("GET", "/me/top/tracks", {"limit": 20, "time_range": "short_term"})
+                for raw in (top_data.get("items") or []) if isinstance(top_data, dict) else []:
+                    norm = self.webapi._norm_track(raw)
+                    if norm and norm["uri"] not in seen_uris:
+                        seen_uris.add(norm["uri"])
+                        vibe_pool.append(norm)
+            except Exception:
+                pass
+
+        random.shuffle(artist_pool)
+        random.shuffle(vibe_pool)
+
+        # Interleave artist tracks and vibe/top tracks for a balanced radio flow
+        mixed: list[dict[str, Any]] = []
+        ai, vi = 0, 0
+        while len(mixed) < 19 and (ai < len(artist_pool) or vi < len(vibe_pool)):
+            for _ in range(2):
+                if ai < len(artist_pool) and len(mixed) < 19:
+                    mixed.append(artist_pool[ai])
+                    ai += 1
+            if vi < len(vibe_pool) and len(mixed) < 19:
+                mixed.append(vibe_pool[vi])
+                vi += 1
+
+        radio_tracks = [seed_track, *mixed]
+        seed_track["coverPath"] = self.covers.resolve(seed_track.get("coverUrl"), wait=True)
+        self.enrich_covers(radio_tracks, wait_first=4)
+
+        # Start playing the seed track immediately and queue the radio mix in background
+        self.play(uri=seed_uri, album_uri=str(seed_track.get("albumUri") or "") or None)
+        queue_uris = [str(t["uri"]) for t in mixed[:12] if t.get("uri")]
+        if queue_uris:
+            self._enqueue_radio_tracks_async(queue_uris)
+
+        return {"ok": True, "seed": seed_track, "tracks": radio_tracks}
 
     def get_queue(self) -> dict[str, Any]:
         backend = self.active_backend()
@@ -2641,6 +2939,14 @@ class SpotifyDaemonState:
             pct = int(round(vol * 100))
             if use_soloist:
                 if self.soloist.ws.send_command("set_volume", volume=pct):
+                    with self.soloist.ws._lock:
+                        if self.soloist.ws._snapshot:
+                            self.soloist.ws._snapshot["volume"] = vol
+                            push_snap = self.soloist.ws._project_locked()
+                        else:
+                            push_snap = None
+                    if push_snap is not None:
+                        self.events.publish("now_playing", push_snap)
                     return {"ok": True, "via": "soloist-ws"}
                 ok, _ = self.soloist.ctl("volume", str(pct))
                 if ok:
@@ -2661,17 +2967,45 @@ class SpotifyDaemonState:
                 return {"ok": True, "via": "webapi"}
 
         elif action == "shuffle":
-            st = bool(payload.get("enabled", False))
+            raw_mode = str(payload.get("mode") or "").lower()
+            if raw_mode in ("off", "on", "smart"):
+                shuf_mode = raw_mode
+            else:
+                shuf_mode = "on" if bool(payload.get("enabled", False)) else "off"
+            st = shuf_mode in ("on", "smart")
+            smart = shuf_mode == "smart"
+            self.soloist.ws.set_smart_shuffle(smart)
+            if not smart:
+                with self._smart_lock:
+                    self._smart_tracks_counter = 0
+
             if use_soloist:
+                if self.soloist.ws.send_command("set_shuffle", enabled=st):
+                    with self.soloist.ws._lock:
+                        if self.soloist.ws._snapshot:
+                            self.soloist.ws._snapshot["shuffle"] = st
+                            self.soloist.ws._snapshot["shuffleMode"] = shuf_mode
+                            push_snap = self.soloist.ws._project_locked()
+                        else:
+                            push_snap = None
+                    if push_snap is not None:
+                        self.events.publish("now_playing", push_snap)
+                    if smart:
+                        self._trigger_smart_shuffle_async(count=3)
+                    return {"ok": True, "via": "soloist-ws", "mode": shuf_mode}
                 ok, _ = self.soloist.ctl("shuffle", "on" if st else "off")
                 if ok:
                     self.invalidate_now_playing()
-                    return {"ok": True, "via": "soloist"}
+                    if smart:
+                        self._trigger_smart_shuffle_async(count=3)
+                    return {"ok": True, "via": "soloist", "mode": shuf_mode}
             if self.bridge.is_connected() and self.playback_engine != "soloist":
-                self.bridge.call("shuffle", {"enabled": st})
-                return {"ok": True, "via": "spicetify"}
+                self.bridge.call("shuffle", {"enabled": st, "mode": shuf_mode})
+                return {"ok": True, "via": "spicetify", "mode": shuf_mode}
             if use_mpris and self.mpris.set_prop("Shuffle", "b", "true" if st else "false"):
-                return {"ok": True, "via": "mpris"}
+                if smart:
+                    self._trigger_smart_shuffle_async(count=3)
+                return {"ok": True, "via": "mpris", "mode": shuf_mode}
             if self.webapi.is_authenticated():
                 dev_id = self.resolve_playback_device(allow_launch=False)
                 q = {"state": "true" if st else "false"}
@@ -2679,21 +3013,44 @@ class SpotifyDaemonState:
                     q["device_id"] = dev_id
                 self.webapi.request("PUT", "/me/player/shuffle", q)
                 self.invalidate_now_playing()
-                return {"ok": True, "via": "webapi"}
+                if smart:
+                    self._trigger_smart_shuffle_async(count=3)
+                return {"ok": True, "via": "webapi", "mode": shuf_mode}
 
         elif action == "loop":
             mode = str(payload.get("mode", "None"))
             api_map = {"None": "off", "Playlist": "context", "Track": "track"}
             if use_soloist:
+                ws_ok = False
+                if mode == "Track":
+                    ws_ok = self.soloist.ws.send_command("set_repeat_track", enabled=True)
+                elif mode == "Playlist":
+                    ok1 = self.soloist.ws.send_command("set_repeat_track", enabled=False)
+                    ok2 = self.soloist.ws.send_command("set_repeat_context", enabled=True)
+                    ws_ok = ok1 and ok2
+                else:
+                    ok1 = self.soloist.ws.send_command("set_repeat_track", enabled=False)
+                    ok2 = self.soloist.ws.send_command("set_repeat_context", enabled=False)
+                    ws_ok = ok1 and ok2
+                if ws_ok:
+                    with self.soloist.ws._lock:
+                        if self.soloist.ws._snapshot:
+                            self.soloist.ws._snapshot["loop"] = mode
+                            push_snap = self.soloist.ws._project_locked()
+                        else:
+                            push_snap = None
+                    if push_snap is not None:
+                        self.events.publish("now_playing", push_snap)
+                    return {"ok": True, "via": "soloist-ws", "mode": mode}
                 ok, _ = self.soloist.ctl("repeat", api_map.get(mode, "off"))
                 if ok:
                     self.invalidate_now_playing()
-                    return {"ok": True, "via": "soloist"}
+                    return {"ok": True, "via": "soloist", "mode": mode}
             if self.bridge.is_connected() and self.playback_engine != "soloist":
                 self.bridge.call("repeat", {"mode": mode})
-                return {"ok": True, "via": "spicetify"}
+                return {"ok": True, "via": "spicetify", "mode": mode}
             if use_mpris and self.mpris.set_prop("LoopStatus", "s", mode):
-                return {"ok": True, "via": "mpris"}
+                return {"ok": True, "via": "mpris", "mode": mode}
             if self.webapi.is_authenticated():
                 dev_id = self.resolve_playback_device(allow_launch=False)
                 q = {"state": api_map.get(mode, "off")}
@@ -2701,7 +3058,7 @@ class SpotifyDaemonState:
                     q["device_id"] = dev_id
                 self.webapi.request("PUT", "/me/player/repeat", q)
                 self.invalidate_now_playing()
-                return {"ok": True, "via": "webapi"}
+                return {"ok": True, "via": "webapi", "mode": mode}
 
         return {"ok": False, "error": f"Could not perform action '{action}'"}
 
@@ -2952,6 +3309,19 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                         return
                     saved = bool(body.get("saved", True))
                     self._send_json(200, state.set_liked(uri, saved))
+                elif path == "/api/radio/track":
+                    uri = str(body.get("uri") or "")
+                    if not uri:
+                        self._send_json(400, {"error": "Missing uri"})
+                        return
+                    self._send_json(
+                        200,
+                        state.start_track_radio(
+                            uri,
+                            seed_name=str(body.get("name") or ""),
+                            seed_artists=str(body.get("artists") or ""),
+                        ),
+                    )
                 elif path == "/api/player":
                     action = str(body.get("action") or "")
                     self._send_json(200, state.player_action(action, body))

@@ -74,6 +74,86 @@ function M.soloistAutoUpdate(): boolean
   return noctalia.getConfig("soloist_auto_update") ~= false
 end
 
+local RU_TO_LATIN_KEY: { [string]: string } = {
+  cyrillic_shorti = "q",
+  cyrillic_tse = "w",
+  cyrillic_u = "e",
+  cyrillic_ka = "r",
+  cyrillic_ie = "t",
+  cyrillic_en = "y",
+  cyrillic_ghe = "u",
+  cyrillic_sha = "i",
+  cyrillic_shcha = "o",
+  cyrillic_ze = "p",
+  cyrillic_ef = "a",
+  cyrillic_yeru = "s",
+  cyrillic_ve = "d",
+  cyrillic_a = "f",
+  cyrillic_pe = "g",
+  cyrillic_er = "h",
+  cyrillic_o = "j",
+  cyrillic_el = "k",
+  cyrillic_de = "l",
+  cyrillic_ya = "z",
+  cyrillic_che = "x",
+  cyrillic_es = "c",
+  cyrillic_em = "v",
+  cyrillic_i = "b",
+  cyrillic_te = "n",
+  cyrillic_softsign = "m",
+  ["й"] = "q", ["ц"] = "w", ["у"] = "e", ["к"] = "r", ["е"] = "t",
+  ["н"] = "y", ["г"] = "u", ["ш"] = "i", ["щ"] = "o", ["з"] = "p",
+  ["ф"] = "a", ["ы"] = "s", ["в"] = "d", ["а"] = "f", ["п"] = "g",
+  ["р"] = "h", ["о"] = "j", ["л"] = "k", ["д"] = "l",
+  ["я"] = "z", ["ч"] = "x", ["с"] = "c", ["м"] = "v", ["и"] = "b",
+  ["т"] = "n", ["ь"] = "m",
+}
+
+local SYMBOL_TO_KEYSYM: { [string]: string } = {
+  [" "] = "space",
+  [","] = "comma",
+  ["."] = "period",
+  ["["] = "bracketleft",
+  ["]"] = "bracketright",
+  ["-"] = "minus",
+  ["="] = "equal",
+}
+
+function M.normalizeKeyChord(raw: string?): string
+  if type(raw) ~= "string" then
+    return ""
+  end
+  if raw == " " then
+    return "space"
+  end
+  local s = string.lower(noctalia.string.trim(raw))
+  if s == "" then
+    return ""
+  end
+  if SYMBOL_TO_KEYSYM[s] ~= nil then
+    return SYMBOL_TO_KEYSYM[s]
+  end
+  if RU_TO_LATIN_KEY[s] ~= nil then
+    return RU_TO_LATIN_KEY[s]
+  end
+  return s
+end
+
+function M.keyPlayPause(): string
+  local k = M.normalizeKeyChord(noctalia.getConfig("key_play_pause"))
+  return k ~= "" and k or "space"
+end
+
+function M.keyPrevTrack(): string
+  local k = M.normalizeKeyChord(noctalia.getConfig("key_prev_track"))
+  return k ~= "" and k or "q"
+end
+
+function M.keyNextTrack(): string
+  local k = M.normalizeKeyChord(noctalia.getConfig("key_next_track"))
+  return k ~= "" and k or "e"
+end
+
 -- Unified Spotify player snapshot: prefers live native MPRIS when official
 -- Spotify desktop is running, and seamlessly falls back to the Web API
 -- remote_player snapshot (used for librespot or other Connect devices) with
@@ -122,6 +202,7 @@ function M.currentPlayer(remote: any): { [string]: any }?
       lengthMs = dur,
       volume = tonumber(remote.volume),
       shuffle = remote.shuffle == true,
+      shuffleMode = tostring(remote.shuffleMode or (remote.shuffle == true and "on" or "off")),
       loop = tostring(remote.loop or "None"),
       deviceName = tostring(remote.deviceName or ""),
     }

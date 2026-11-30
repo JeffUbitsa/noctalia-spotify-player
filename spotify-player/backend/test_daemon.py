@@ -276,6 +276,133 @@ class DaemonTests(unittest.TestCase):
             self.assertEqual(calls[1], ("PUT", "/me/library", {"uris": "spotify:track:abc123"}))
             self.assertEqual(calls[2], ("DELETE", "/me/library", {"uris": "spotify:track:abc123"}))
 
+    def test_soloist_options_changed_and_volume_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            covers = sd.CoverCache(Path(tmp))
+            events = sd.EventBroadcaster()
+            ws = sd.SoloistWsClient("127.0.0.1", 19732, covers, events)
+            ws._connected = True
+            ws._handle_frame(json.dumps({
+                "type": "playback_state",
+                "status": "paused",
+                "item": {
+                    "uri": "spotify:track:abc",
+                    "decorations": {
+                        "identity": {"name": "Song"},
+                        "playback": {"duration_ms": 180000},
+                    },
+                },
+                "position": {"position_ms": 10000, "speed": 0},
+                "volume": 50,
+                "is_active": True,
+                "options": {"shuffle": False, "repeat": "off", "modes": {"context_enhancement": "NONE"}},
+            }))
+            snap = ws.get_snapshot()
+            assert snap is not None
+            self.assertEqual(snap["volume"], 0.5)
+            self.assertEqual(snap["shuffleMode"], "off")
+            self.assertEqual(snap["loop"], "None")
+
+            # Regular shuffle + repeat track via options_changed
+            ws._handle_frame(json.dumps({
+                "type": "options_changed",
+                "options": {"shuffle": True, "repeat": "track", "modes": {"context_enhancement": "NONE"}},
+            }))
+            snap = ws.get_snapshot()
+            assert snap is not None
+            self.assertTrue(snap["shuffle"])
+            self.assertEqual(snap["shuffleMode"], "on")
+            self.assertEqual(snap["loop"], "Track")
+
+            # Smart shuffle active stays "smart" across options_changed while shuffle=True
+            ws.set_smart_shuffle(True)
+            ws._handle_frame(json.dumps({
+                "type": "options_changed",
+                "options": {"shuffle": True, "repeat": "context", "modes": {"context_enhancement": "NONE"}},
+            }))
+            snap = ws.get_snapshot()
+            assert snap is not None
+            self.assertEqual(snap["shuffleMode"], "smart")
+            self.assertEqual(snap["loop"], "Playlist")
+
+            # External shuffle off clears smart shuffle
+            ws._handle_frame(json.dumps({
+                "type": "options_changed",
+                "options": {"shuffle": False, "repeat": "off", "modes": {"context_enhancement": "NONE"}},
+            }))
+            snap = ws.get_snapshot()
+            assert snap is not None
+            self.assertFalse(snap["shuffle"])
+            self.assertEqual(snap["shuffleMode"], "off")
+            self.assertFalse(ws.is_smart_shuffle())
+
+            # PipeWire volume_changed immediately updates snapshot volume
+            ws._handle_frame(json.dumps({"type": "volume_changed", "volume": 72}))
+            snap = ws.get_snapshot()
+            assert snap is not None
+            self.assertAlmostEqual(snap["volume"], 0.72, places=2)
+
+    def test_track_radio_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = sd.SpotifyDaemonState(
+                Path(tmp) / "data",
+                Path(tmp) / "cache",
+                0,
+                "webapi",
+                "",
+                playback_engine="soloist",
+                soloist_auto_update=False,
+            )
+            st.webapi.is_authenticated = lambda: True  # type: ignore[method-assign]
+            played: list[str] = []
+            queued: list[str] = []
+            st.play = lambda uri=None, context_uri=None, album_uri=None: (played.append(str(uri)), {"ok": True})[1]  # type: ignore[method-assign]
+            st._enqueue_radio_tracks_async = lambda uris: queued.extend(uris)  # type: ignore[method-assign]
+
+            def fake_req(method: str, path: str, query=None, json_body=None):
+                if path == "/tracks/seed1":
+                    return {
+                        "id": "seed1",
+                        "uri": "spotify:track:seed1",
+                        "name": "Seed Song",
+                        "artists": [{"id": "art1", "name": "Band A"}],
+                        "album": {"id": "alb1", "uri": "spotify:album:alb1", "name": "Album 1", "images": []},
+                        "duration_ms": 200000,
+                    }
+                if path == "/artists/art1/albums":
+                    return {"items": []}
+                if path == "/me/top/tracks":
+                    return {
+                        "items": [
+                            {
+                                "id": "top1",
+                                "uri": "spotify:track:top1",
+                                "name": "Top Song",
+                                "artists": [{"name": "Band B"}],
+                                "album": {"name": "Album B", "images": []},
+                                "duration_ms": 180000,
+                            }
+                        ]
+                    }
+                return {}
+
+            st.webapi.request = fake_req  # type: ignore[method-assign]
+            st.webapi.search = lambda q, limit=10, rich=False: {  # type: ignore[method-assign]
+                "tracks": [
+                    {"id": "seed1", "uri": "spotify:track:seed1", "name": "Seed Song", "artists": "Band A", "album": "Album 1", "durationMs": 200000, "coverUrl": ""},
+                    {"id": "rel1", "uri": "spotify:track:rel1", "name": "Related Song", "artists": "Band A", "album": "Album 2", "durationMs": 210000, "coverUrl": ""},
+                ]
+            }
+            res = st.start_track_radio("spotify:track:seed1")
+            self.assertTrue(res["ok"])
+            self.assertEqual(played, ["spotify:track:seed1"])
+            uris = [t["uri"] for t in res["tracks"]]
+            self.assertEqual(uris[0], "spotify:track:seed1")
+            self.assertIn("spotify:track:rel1", uris)
+            self.assertIn("spotify:track:top1", uris)
+            self.assertEqual(len(uris), len(set(uris)))
+            self.assertEqual(set(queued), {"spotify:track:rel1", "spotify:track:top1"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -98,6 +98,27 @@ description_key = "settings.auto_launch_spotify.description"
 default = true
 visible_when = { key = "playback_engine", values = ["spotify_desktop", "auto"] }
 
+[[setting]]
+key = "key_play_pause"
+type = "string"
+label_key = "settings.key_play_pause.label"
+description_key = "settings.key_play_pause.description"
+default = "space"
+
+[[setting]]
+key = "key_prev_track"
+type = "string"
+label_key = "settings.key_prev_track.label"
+description_key = "settings.key_prev_track.description"
+default = "q"
+
+[[setting]]
+key = "key_next_track"
+type = "string"
+label_key = "settings.key_next_track.label"
+description_key = "settings.key_next_track.description"
+default = "e"
+
 [[service]]
 id = "service"
 entry = "service.luau"
@@ -109,7 +130,22 @@ width = 960
 height = 660
 placement = "floating"
 position = "center"
+keyboard_focus = "exclusive"
 dismiss_on_outside_click = true
+capture_keys = [
+  "space",
+  "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+  "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "left", "right", "up", "down",
+  "comma", "period", "bracketleft", "bracketright", "minus", "equal",
+  "Cyrillic_shorti", "Cyrillic_tse", "Cyrillic_u", "Cyrillic_ka", "Cyrillic_ie",
+  "Cyrillic_en", "Cyrillic_ghe", "Cyrillic_sha", "Cyrillic_shcha", "Cyrillic_ze",
+  "Cyrillic_ef", "Cyrillic_yeru", "Cyrillic_ve", "Cyrillic_a", "Cyrillic_pe",
+  "Cyrillic_er", "Cyrillic_o", "Cyrillic_el", "Cyrillic_de",
+  "Cyrillic_ya", "Cyrillic_che", "Cyrillic_es", "Cyrillic_em", "Cyrillic_i",
+  "Cyrillic_te", "Cyrillic_softsign",
+]
 
 [[widget]]
 id = "bar"
