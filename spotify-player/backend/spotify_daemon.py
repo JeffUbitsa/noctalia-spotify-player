@@ -1373,6 +1373,7 @@ class SpotifyWebApiClient:
         self.port = port
         self.token_path = data_dir / "webapi_tokens.json"
         self.config_path = data_dir / "webapi_config.json"
+        self._user_id = ""
         self._lock = threading.Lock()
         self._tokens: dict[str, Any] = read_json(self.token_path) or {}
         self._cfg: dict[str, Any] = read_json(self.config_path) or {}
@@ -1684,6 +1685,17 @@ class SpotifyWebApiClient:
             "hasMore": bool(data.get("next")),
         }
 
+    def get_user_id(self) -> str:
+        if self._user_id:
+            return self._user_id
+        try:
+            data = self.request("GET", "/me")
+            if isinstance(data, dict) and data.get("id"):
+                self._user_id = str(data["id"])
+        except Exception:
+            pass
+        return self._user_id
+
     def get_liked_tracks(self, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         data = self.request("GET", "/me/tracks", {"limit": min(limit, 50), "offset": offset})
         tracks: list[dict[str, Any]] = []
@@ -1693,11 +1705,13 @@ class SpotifyWebApiClient:
             norm = self._norm_track(entry.get("track"))
             if norm:
                 tracks.append(norm)
+        uid = self.get_user_id()
         return {
             "tracks": tracks,
             "total": int(data.get("total") or len(tracks)),
             "offset": offset,
             "hasMore": bool(data.get("next")),
+            "contextUri": f"spotify:user:{uid}:collection" if uid else "",
         }
 
     @staticmethod
@@ -1898,16 +1912,31 @@ class SpotifyWebApiClient:
         context_uri: str | None = None,
         device_id: str | None = None,
         album_uri: str | None = None,
+        uris: list[str] | None = None,
     ) -> None:
         query = {"device_id": device_id} if device_id else None
         effective_context = context_uri
-        if not effective_context and uri and uri.startswith("spotify:track:") and album_uri:
+        is_collection = isinstance(effective_context, str) and effective_context.endswith(":collection")
+        clean_uris = [str(u) for u in (uris or []) if isinstance(u, str) and u.startswith("spotify:track:")]
+        if not effective_context and not clean_uris and uri and uri.startswith("spotify:track:") and album_uri:
             effective_context = album_uri
 
         body: dict[str, Any] = {}
-        if effective_context:
+        if is_collection and clean_uris:
+            # Spotify Web API rejects spotify:user:<id>:collection as context_uri;
+            # play the Liked Songs track list directly so Shuffle stays strictly inside Liked Songs.
+            if uri and uri.startswith("spotify:track:") and uri not in clean_uris:
+                clean_uris = [uri, *clean_uris[:99]]
+            body["uris"] = clean_uris[:100]
+            if uri and uri.startswith("spotify:track:"):
+                body["offset"] = {"uri": uri}
+        elif effective_context:
             body["context_uri"] = effective_context
             if uri and uri.startswith("spotify:track:"):
+                body["offset"] = {"uri": uri}
+        elif clean_uris:
+            body["uris"] = clean_uris[:100]
+            if uri and uri.startswith("spotify:track:") and uri in body["uris"]:
                 body["offset"] = {"uri": uri}
         elif uri:
             if uri.startswith("spotify:track:"):
@@ -1918,10 +1947,21 @@ class SpotifyWebApiClient:
         try:
             self.request("PUT", "/me/player/play", query, body if body else None)
         except RuntimeError as exc:
+            if is_collection and not clean_uris and ("400" in str(exc) or "403" in str(exc) or "404" in str(exc)):
+                liked = self.get_liked_tracks(limit=50, offset=0)
+                fallback_uris = [str(t["uri"]) for t in liked.get("tracks") or [] if t.get("uri")]
+                if uri and uri.startswith("spotify:track:") and uri not in fallback_uris:
+                    fallback_uris = [uri, *fallback_uris]
+                if fallback_uris:
+                    fb_body: dict[str, Any] = {"uris": fallback_uris[:100]}
+                    if uri and uri.startswith("spotify:track:"):
+                        fb_body["offset"] = {"uri": uri}
+                    self.request("PUT", "/me/player/play", query, fb_body)
+                    return
             if device_id and ("403" in str(exc) or "404" in str(exc)):
                 self.transfer_playback(device_id, play=False)
                 time.sleep(0.4)
-                if "uris" in body and uri and uri.startswith("spotify:track:"):
+                if "uris" in body and len(body["uris"]) == 1 and uri and uri.startswith("spotify:track:"):
                     tid = uri.split(":")[-1]
                     try:
                         tr = self.request("GET", f"/tracks/{urllib.parse.quote(tid)}")
@@ -2112,8 +2152,10 @@ class SpotifyDaemonState:
         self._last_auto_skip_ts = 0.0
         self._smart_lock = threading.Lock()
         self._smart_seen_uris: set[str] = set()
+        self._smart_injected_uris: list[str] = []
         self._smart_tracks_counter = 0
         self._smart_injecting = False
+        self._radio_gen = 0
 
         self.soloist.ws.on_track_loading = self._should_auto_skip_removed
         self.soloist.ws.on_track_started = self._on_track_started_smart_shuffle
@@ -2390,6 +2432,7 @@ class SpotifyDaemonState:
 
     def get_liked(self, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         backend = self.active_backend()
+        context_uri = ""
         if backend == "spicetify":
             res = self.bridge.call("liked", {"limit": limit, "offset": offset})
             tracks = res.get("tracks") or []
@@ -2400,10 +2443,18 @@ class SpotifyDaemonState:
             tracks = res["tracks"]
             total = res["total"]
             has_more = res["hasMore"]
+            context_uri = str(res.get("contextUri") or "")
         else:
             raise RuntimeError("No Spotify backend connected.")
         self.enrich_covers(tracks)
-        return {"backend": backend, "tracks": tracks, "total": total, "offset": offset, "hasMore": has_more}
+        return {
+            "backend": backend,
+            "tracks": tracks,
+            "total": total,
+            "offset": offset,
+            "hasMore": has_more,
+            "contextUri": context_uri,
+        }
 
     def _should_auto_skip_removed(self, uri: str, status_raw: str) -> bool:
         now = time.monotonic()
@@ -2512,11 +2563,23 @@ class SpotifyDaemonState:
                     self.add_to_queue(u)
                     with self._smart_lock:
                         self._smart_seen_uris.add(u)
+                        self._smart_injected_uris.append(u)
                 except Exception:
                     pass
         finally:
             with self._smart_lock:
                 self._smart_injecting = False
+
+    def _purge_injected_queue(self) -> None:
+        """Auto-skip any tracks previously injected by Smart Shuffle or Track Radio."""
+        with self._smart_lock:
+            self._radio_gen += 1
+            stale = list(self._smart_injected_uris)
+            self._smart_injected_uris.clear()
+        if stale:
+            with self._removed_lock:
+                for u in stale:
+                    self._removed_queue_uris[u] = self._removed_queue_uris.get(u, 0) + 1
 
     def search(self, query: str, limit: int = 10, wait_covers: int = 0, rich: bool = False) -> dict[str, Any]:
         backend = self.active_backend()
@@ -2561,11 +2624,24 @@ class SpotifyDaemonState:
         return res
 
     def _enqueue_radio_tracks_async(self, uris: list[str]) -> None:
+        with self._smart_lock:
+            self._radio_gen += 1
+            my_gen = self._radio_gen
+
         def worker() -> None:
             time.sleep(0.35)
             for u in uris:
+                with self._smart_lock:
+                    if self._radio_gen != my_gen:
+                        return
                 try:
                     self.add_to_queue(u)
+                    with self._smart_lock:
+                        if self._radio_gen != my_gen:
+                            with self._removed_lock:
+                                self._removed_queue_uris[u] = self._removed_queue_uris.get(u, 0) + 1
+                            return
+                        self._smart_injected_uris.append(u)
                     time.sleep(0.08)
                 except Exception:
                     pass
@@ -2712,7 +2788,7 @@ class SpotifyDaemonState:
         self.enrich_covers(radio_tracks, wait_first=0)
 
         # Start playing the seed track immediately and queue the radio mix in background
-        self.play(uri=seed_uri, album_uri=str(seed_track.get("albumUri") or "") or None)
+        self.play(uri=seed_uri, album_uri=str(seed_track.get("albumUri") or "") or None, _from_radio=True)
         queue_uris = [str(t["uri"]) for t in mixed[:12] if t.get("uri")]
         if queue_uris:
             self._enqueue_radio_tracks_async(queue_uris)
@@ -2815,7 +2891,12 @@ class SpotifyDaemonState:
         uri: str | None = None,
         context_uri: str | None = None,
         album_uri: str | None = None,
+        uris: list[str] | None = None,
+        _from_radio: bool = False,
     ) -> dict[str, Any]:
+        # Starting normal playback clears any leftover Smart Shuffle / Track Radio injected tracks
+        if not _from_radio:
+            self._purge_injected_queue()
         # If the user explicitly plays a track, make sure it is not auto-skipped
         if uri:
             with self._removed_lock:
@@ -2826,8 +2907,8 @@ class SpotifyDaemonState:
             self.invalidate_now_playing()
             return {"ok": True, "backend": "spicetify"}
 
-        # Fast-path local Soloist WebSocket when playing a single URI without playlist offset
-        if self._prefer_soloist_ctl() and uri and not context_uri:
+        # Fast-path local Soloist WebSocket when playing a single URI (or collection/playlist URI directly)
+        if self._prefer_soloist_ctl() and uri and not context_uri and not uris:
             if self.soloist.ws.send_command("play", uri=uri):
                 self.invalidate_now_playing()
                 return {"ok": True, "backend": "soloist-ws"}
@@ -2838,7 +2919,13 @@ class SpotifyDaemonState:
 
         if self.webapi.is_authenticated():
             dev_id = self.resolve_playback_device(allow_launch=True)
-            self.webapi.play(uri=uri, context_uri=context_uri, device_id=dev_id, album_uri=album_uri)
+            self.webapi.play(
+                uri=uri,
+                context_uri=context_uri,
+                device_id=dev_id,
+                album_uri=album_uri,
+                uris=uris,
+            )
             self.invalidate_now_playing()
             return {"ok": True, "backend": "webapi", "deviceId": dev_id}
         target = uri or context_uri
@@ -2990,6 +3077,8 @@ class SpotifyDaemonState:
             if not smart:
                 with self._smart_lock:
                     self._smart_tracks_counter = 0
+                # Ensure regular shuffle / off never plays tracks previously injected by Smart Shuffle
+                self._purge_injected_queue()
 
             if use_soloist:
                 if self.soloist.ws.send_command("set_shuffle", enabled=st):
@@ -3298,7 +3387,16 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                     else:
                         self._send_json(400, {"error": "Invalid URL"})
                 elif path == "/api/play":
-                    self._send_json(200, state.play(body.get("uri"), body.get("contextUri"), body.get("albumUri")))
+                    uris_param = body.get("uris") if isinstance(body.get("uris"), list) else None
+                    self._send_json(
+                        200,
+                        state.play(
+                            body.get("uri"),
+                            body.get("contextUri"),
+                            body.get("albumUri"),
+                            uris=uris_param,
+                        ),
+                    )
                 elif path == "/api/queue/add":
                     uri = str(body.get("uri") or "")
                     if not uri:

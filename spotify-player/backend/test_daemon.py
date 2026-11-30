@@ -356,7 +356,7 @@ class DaemonTests(unittest.TestCase):
             st.webapi.is_authenticated = lambda: True  # type: ignore[method-assign]
             played: list[str] = []
             queued: list[str] = []
-            st.play = lambda uri=None, context_uri=None, album_uri=None: (played.append(str(uri)), {"ok": True})[1]  # type: ignore[method-assign]
+            st.play = lambda uri=None, context_uri=None, album_uri=None, **kw: (played.append(str(uri)), {"ok": True})[1]  # type: ignore[method-assign]
             st._enqueue_radio_tracks_async = lambda uris: queued.extend(uris)  # type: ignore[method-assign]
 
             def fake_req(method: str, path: str, query=None, json_body=None):
@@ -402,6 +402,40 @@ class DaemonTests(unittest.TestCase):
             self.assertIn("spotify:track:top1", uris)
             self.assertEqual(len(uris), len(set(uris)))
             self.assertEqual(set(queued), {"spotify:track:rel1", "spotify:track:top1"})
+
+    def test_regular_shuffle_purges_smart_injected_and_liked_uses_uris(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = sd.SpotifyDaemonState(
+                Path(tmp) / "data",
+                Path(tmp) / "cache",
+                0,
+                "webapi",
+                "",
+                playback_engine="soloist",
+                soloist_auto_update=False,
+            )
+            # Simulate tracks injected by Smart Shuffle
+            with st._smart_lock:
+                st._smart_injected_uris.extend(["spotify:track:smart1", "spotify:track:smart2"])
+            st._purge_injected_queue()
+            self.assertTrue(st._should_auto_skip_removed("spotify:track:smart1", "buffering"))
+            self.assertTrue(st._should_auto_skip_removed("spotify:track:smart2", "buffering"))
+
+            # Verify Web API play() uses liked uris list instead of rejecting :collection context_uri
+            sent_bodies: list[dict] = []
+            st.webapi.request = lambda m, p, q=None, b=None: (sent_bodies.append(b or {}), {})[1]  # type: ignore[method-assign]
+            st.webapi.play(
+                uri="spotify:track:liked2",
+                context_uri="spotify:user:u1:collection",
+                uris=["spotify:track:liked1", "spotify:track:liked2", "spotify:track:liked3"],
+            )
+            self.assertEqual(
+                sent_bodies[0],
+                {
+                    "uris": ["spotify:track:liked1", "spotify:track:liked2", "spotify:track:liked3"],
+                    "offset": {"uri": "spotify:track:liked2"},
+                },
+            )
 
 
 if __name__ == "__main__":

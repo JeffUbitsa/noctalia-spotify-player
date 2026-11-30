@@ -200,7 +200,7 @@ local function seekToPosition(targetMs: number, mprisTrackId: string, curTrackId
   render()
 end
 
-local function playTrack(uri: string, contextUri: string?, albumUri: string?)
+local function playTrack(uri: string, contextUri: string?, albumUri: string?, uris: { string }?)
   if uri == "" then
     return
   end
@@ -212,6 +212,9 @@ local function playTrack(uri: string, contextUri: string?, albumUri: string?)
   end
   if type(albumUri) == "string" and albumUri ~= "" then
     payload.albumUri = albumUri
+  end
+  if type(uris) == "table" and #uris > 0 then
+    payload.uris = uris
   end
   common.httpPostJson("/api/play", payload, function(data, err)
     if err ~= nil then
@@ -650,6 +653,9 @@ loadLiked = function(append: boolean)
     else
       trackList = incoming
     end
+    if type(data.contextUri) == "string" and data.contextUri ~= "" then
+      trackListContextUri = data.contextUri
+    end
     trackListTotal = tonumber(data.total) or #trackList
     trackListOffset = #trackList
     trackListHasMore = data.hasMore == true
@@ -702,6 +708,9 @@ loadPlaylistTracks = function(pl: { [string]: any }, append: boolean)
       end
     else
       trackList = incoming
+    end
+    if type(data.contextUri) == "string" and data.contextUri ~= "" then
+      trackListContextUri = data.contextUri
     end
     trackListTotal = tonumber(data.total) or #trackList
     trackListOffset = #trackList
@@ -1035,13 +1044,13 @@ local function buildSidebar()
   return node
 end
 
-local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: string?, playingTrackId: string)
+local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: string?, playingTrackId: string, listUris: { string }?)
   local uri = tostring(track.uri or "")
   local tid = tostring(track.id or "")
   local rowKey = `trk-{idx}-{uri}`
   local isPlaying = playingTrackId ~= "" and (tid == playingTrackId or uri:find(playingTrackId, 1, true) ~= nil)
   local liked = isTrackLiked(uri ~= "" and uri or tid)
-  contextTracks[rowKey] = { track = track, contextUri = contextUri }
+  contextTracks[rowKey] = { track = track, contextUri = contextUri, listUris = listUris }
 
   local subtitle = tostring(track.artists or "")
   if type(track.album) == "string" and track.album ~= "" then
@@ -1058,7 +1067,7 @@ local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: 
     align = "center",
     fill = isPlaying and "primary/0.15" or "surface_container",
     onClick = function()
-      playTrack(uri, contextUri, tostring(track.albumUri or ""))
+      playTrack(uri, contextUri, tostring(track.albumUri or ""), listUris)
     end,
   }, {
     coverThumb(track.coverPath, 38, "music", 6),
@@ -1189,8 +1198,19 @@ local function buildTrackListView(playingTrackId: string)
       table.insert(rows, ui.label({ text = tr("tracks.empty"), color = "on_surface_variant", fontSize = 13 }))
     else
       local ctxUri = trackListContextUri ~= "" and trackListContextUri or nil
+      local listUris = nil
+      if activeView == "liked" then
+        listUris = {}
+        local cap = math.min(totalLoaded, 100)
+        for j = 1, cap do
+          local u = tostring(trackList[j].uri or "")
+          if u ~= "" then
+            table.insert(listUris, u)
+          end
+        end
+      end
       for i = 1, totalLoaded do
-        table.insert(rows, buildTrackRow(trackList[i], i, ctxUri, playingTrackId))
+        table.insert(rows, buildTrackRow(trackList[i], i, ctxUri, playingTrackId, listUris))
       end
       if trackListHasMore then
         table.insert(rows, ui.row({ key = "load-more-row", justify = "center", paddingV = 8 }, {
@@ -2710,7 +2730,7 @@ function onTrackMenuAction(actionId: string, context: string)
   end
   local uri = tostring(entry.track.uri or "")
   if actionId == "play" then
-    playTrack(uri, entry.contextUri, tostring(entry.track.albumUri or ""))
+    playTrack(uri, entry.contextUri, tostring(entry.track.albumUri or ""), entry.listUris)
   elseif actionId == "like" then
     toggleLikeTrack(uri ~= "" and uri or tostring(entry.track.id or ""), tostring(entry.track.name or ""))
   elseif actionId == "radio" then
