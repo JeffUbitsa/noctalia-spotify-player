@@ -2373,8 +2373,8 @@ class SpotifyDaemonState:
         return None
 
     def _on_soloist_auth_state(self, logged_in: bool, is_active: bool) -> None:
-        if logged_in and self.playback_engine in ("soloist", "auto") and self.port > 0:
-            self.ensure_soloist_active_async(initial_delay=0.8, allow_spotify_fallback=True)
+        if logged_in and not is_active and self.playback_engine in ("soloist", "auto") and self.port > 0:
+            self.ensure_soloist_active_async(initial_delay=0.8, allow_spotify_fallback=True, force=True)
 
     def _wait_for_soloist_login(self, timeout_sec: float = 8.0) -> bool:
         deadline = time.monotonic() + max(1.0, timeout_sec)
@@ -2457,6 +2457,11 @@ class SpotifyDaemonState:
         if not self.soloist.is_installed() or not self.soloist.has_api_key():
             return {"ok": False, "reason": "soloist_not_configured"}
 
+        # Wait briefly if Soloist auto-updater is actively replacing the binary
+        upd_deadline = time.monotonic() + 20.0
+        while self.soloist._updating and time.monotonic() < upd_deadline:
+            time.sleep(0.5)
+
         # Phase 0: Wait for network / VPN (Clash Verge etc.) to reach Spotify API
         net_deadline = time.monotonic() + max(1.0, network_wait_sec)
         net_ok = False
@@ -2538,6 +2543,7 @@ class SpotifyDaemonState:
         self,
         initial_delay: float = 0.0,
         allow_spotify_fallback: bool = True,
+        force: bool = False,
     ) -> None:
         if self.playback_engine not in ("soloist", "auto"):
             return
@@ -2545,7 +2551,7 @@ class SpotifyDaemonState:
             now = time.monotonic()
             if self._activating_soloist:
                 return
-            if (now - self._last_activate_ok_ts) < 25.0:
+            if not force and (now - self._last_activate_ok_ts) < 25.0:
                 return
             self._activating_soloist = True
 
