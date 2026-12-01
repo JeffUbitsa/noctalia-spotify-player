@@ -437,6 +437,71 @@ class DaemonTests(unittest.TestCase):
                 },
             )
 
+    def test_ensure_soloist_active_headless_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = sd.SpotifyDaemonState(
+                Path(tmp) / "data",
+                Path(tmp) / "cache",
+                0,
+                "webapi",
+                "",
+                playback_engine="soloist",
+                soloist_name="Noctalia",
+                soloist_auto_update=False,
+            )
+            st.webapi.is_authenticated = lambda: True  # type: ignore[method-assign]
+            st.soloist.is_installed = lambda: True  # type: ignore[method-assign]
+            st.soloist.has_api_key = lambda: True  # type: ignore[method-assign]
+            st.soloist.is_running = lambda: True  # type: ignore[method-assign]
+            st.soloist.ctl = lambda *a, **kw: (True, "")  # type: ignore[method-assign]
+
+            # Case 1: Headless activation succeeds via transfer_playback without launching Spotify desktop
+            launched = {"n": 0}
+            closed = {"n": 0}
+            transfers: list[tuple[str, bool]] = []
+            state_box = {"active": False}
+
+            st._launch_desktop_spotify = lambda: (launched.__setitem__("n", launched["n"] + 1), True)[1]  # type: ignore[method-assign]
+            st.mpris.is_running = lambda: False  # type: ignore[method-assign]
+            st.mpris.quit = lambda: (closed.__setitem__("n", closed["n"] + 1), True)[1]  # type: ignore[method-assign]
+            st.webapi.list_devices = lambda: [  # type: ignore[method-assign]
+                {"id": "dev-noc", "name": "Noctalia", "type": "Speaker", "is_active": state_box["active"]}
+            ]
+
+            def fake_transfer(dev_id: str, play: bool = False) -> None:
+                transfers.append((dev_id, play))
+                state_box["active"] = True
+
+            st.webapi.transfer_playback = fake_transfer  # type: ignore[method-assign]
+            res1 = st.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=2.0)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["method"], "headless")
+            self.assertEqual(transfers, [("dev-noc", False)])
+            self.assertEqual(launched["n"], 0)
+            self.assertEqual(closed["n"], 0)
+
+            # Case 2: Device missing headlessly -> launches Spotify desktop, activates Noctalia, then closes Spotify
+            state_box["active"] = False
+            device_visible = {"v": False}
+
+            def fake_launch() -> bool:
+                launched["n"] += 1
+                device_visible["v"] = True
+                return True
+
+            st._launch_desktop_spotify = fake_launch  # type: ignore[method-assign]
+            st.webapi.list_devices = lambda: (  # type: ignore[method-assign]
+                [{"id": "dev-noc", "name": "Noctalia", "type": "Speaker", "is_active": state_box["active"]}]
+                if device_visible["v"]
+                else []
+            )
+            res2 = st.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=1.1)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["method"], "spotify_fallback")
+            self.assertTrue(res2["closedSpotify"])
+            self.assertEqual(launched["n"], 1)
+            self.assertEqual(closed["n"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
