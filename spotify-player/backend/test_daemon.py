@@ -455,32 +455,48 @@ class DaemonTests(unittest.TestCase):
             st.soloist.is_running = lambda: True  # type: ignore[method-assign]
             st.soloist.ctl = lambda *a, **kw: (True, "")  # type: ignore[method-assign]
 
-            # Case 1: Headless activation succeeds via transfer_playback without launching Spotify desktop
+            # Case 1: Boot before VPN/network -> Soloist had login_failed, restarts automatically once network is up,
+            # then activates headlessly without launching Spotify desktop!
             launched = {"n": 0}
             closed = {"n": 0}
+            restarts = {"n": 0}
             transfers: list[tuple[str, bool]] = []
-            state_box = {"active": False}
+            state_box = {"active": False, "logged_in": False}
+            st.soloist._login_failed = True
+            st.soloist.ws._logged_in = False
 
+            def fake_restart():
+                restarts["n"] += 1
+                st.soloist._login_failed = False
+                st.soloist.ws._logged_in = True
+                state_box["logged_in"] = True
+                return {}
+
+            st.soloist.restart = fake_restart  # type: ignore[method-assign]
             st._launch_desktop_spotify = lambda: (launched.__setitem__("n", launched["n"] + 1), True)[1]  # type: ignore[method-assign]
             st.mpris.is_running = lambda: False  # type: ignore[method-assign]
             st.mpris.quit = lambda: (closed.__setitem__("n", closed["n"] + 1), True)[1]  # type: ignore[method-assign]
-            st.webapi.list_devices = lambda: [  # type: ignore[method-assign]
-                {"id": "dev-noc", "name": "Noctalia", "type": "Speaker", "is_active": state_box["active"]}
-            ]
+            st.webapi.list_devices_checked = lambda: (  # type: ignore[method-assign]
+                True,
+                [{"id": "dev-noc", "name": "Noctalia", "type": "Speaker", "is_active": state_box["active"]}]
+                if state_box["logged_in"]
+                else [],
+            )
 
             def fake_transfer(dev_id: str, play: bool = False) -> None:
                 transfers.append((dev_id, play))
                 state_box["active"] = True
 
             st.webapi.transfer_playback = fake_transfer  # type: ignore[method-assign]
-            res1 = st.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=2.0)
+            res1 = st.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=2.0, network_wait_sec=2.0)
             self.assertTrue(res1["ok"])
             self.assertEqual(res1["method"], "headless")
+            self.assertEqual(restarts["n"], 1)
             self.assertEqual(transfers, [("dev-noc", False)])
             self.assertEqual(launched["n"], 0)
             self.assertEqual(closed["n"], 0)
 
-            # Case 2: Device missing headlessly -> launches Spotify desktop, activates Noctalia, then closes Spotify
+            # Case 2: Device missing headlessly even when logged in -> launches Spotify desktop, activates Noctalia, closes Spotify
             state_box["active"] = False
             device_visible = {"v": False}
 
@@ -490,17 +506,23 @@ class DaemonTests(unittest.TestCase):
                 return True
 
             st._launch_desktop_spotify = fake_launch  # type: ignore[method-assign]
-            st.webapi.list_devices = lambda: (  # type: ignore[method-assign]
+            st.webapi.list_devices_checked = lambda: (  # type: ignore[method-assign]
+                True,
                 [{"id": "dev-noc", "name": "Noctalia", "type": "Speaker", "is_active": state_box["active"]}]
                 if device_visible["v"]
-                else []
+                else [],
             )
-            res2 = st.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=1.1)
+            res2 = st.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=1.5, network_wait_sec=2.0)
             self.assertTrue(res2["ok"])
             self.assertEqual(res2["method"], "spotify_fallback")
             self.assertTrue(res2["closedSpotify"])
             self.assertEqual(launched["n"], 1)
             self.assertEqual(closed["n"], 1)
+
+            # Case 3: Verify real MprisController.quit() has no AttributeError
+            mc = sd.MprisController()
+            mc.is_running = lambda: False  # type: ignore[method-assign]
+            self.assertTrue(mc.quit())
 
 
 if __name__ == "__main__":

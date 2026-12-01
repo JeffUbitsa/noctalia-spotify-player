@@ -772,6 +772,8 @@ class SoloistManager:
         self._proc: subprocess.Popen[str] | None = None
         self._last_line = ""
         self._updating = False
+        self._login_failed = False
+        self._started_mono = 0.0
         self._meta: dict[str, Any] = read_json(self.meta_path) or {}
         self.ws = SoloistWsClient("127.0.0.1", ws_port, covers, events)
         if api_key.strip():
@@ -1052,6 +1054,8 @@ class SoloistManager:
         ]
         with self._lock:
             self._last_line = "Starting Spotify Soloist..."
+            self._login_failed = False
+            self._started_mono = time.monotonic()
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -1065,6 +1069,22 @@ class SoloistManager:
         self.ws.start()
         return self.info()
 
+    def needs_login_restart(self) -> bool:
+        if not self.is_running():
+            return False
+        logged_in, _ = self.ws.auth_info()
+        if logged_in:
+            return False
+        with self._lock:
+            failed = self._login_failed
+            age = time.monotonic() - self._started_mono if self._started_mono > 0 else 0.0
+        return failed or (self.ws.is_connected() and age >= 3.0) or age >= 6.0
+
+    def restart(self) -> dict[str, Any]:
+        self.stop()
+        time.sleep(0.4)
+        return self.start()
+
     def _watch_output(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stdout is not None
         try:
@@ -1072,9 +1092,12 @@ class SoloistManager:
                 line = raw.strip()
                 if not line:
                     continue
+                low = line.lower()
                 with self._lock:
                     self._last_line = line[:240]
-                if "expired" in line.lower() and self.auto_update:
+                    if "login failed" in low:
+                        self._login_failed = True
+                if "expired" in low and self.auto_update:
                     threading.Thread(target=self._recover_expired, daemon=True).start()
         except Exception:
             pass
@@ -1375,7 +1398,7 @@ class MprisController:
     def quit(self) -> bool:
         if not self.is_running():
             return True
-        if self._has_busctl:
+        if shutil.which("busctl"):
             try:
                 subprocess.run(
                     ["busctl", "--user", "call", MPRIS_BUS, MPRIS_PATH, "org.mpris.MediaPlayer2", "Quit"],
@@ -1393,7 +1416,28 @@ class MprisController:
                 time.sleep(0.25)
         if shutil.which("pkill"):
             try:
-                subprocess.run(["pkill", "-x", "spotify"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False)
+                subprocess.run(
+                    ["pkill", "-TERM", "-x", "spotify"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+            except Exception:
+                pass
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                if not self.is_running():
+                    return True
+                time.sleep(0.25)
+            try:
+                subprocess.run(
+                    ["pkill", "-KILL", "-x", "spotify"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
             except Exception:
                 pass
         return not self.is_running()
@@ -1621,12 +1665,16 @@ class SpotifyWebApiClient:
                 err_msg = err_text or f"HTTP {exc.code}"
             raise RuntimeError(f"Spotify API {exc.code}: {err_msg}") from exc
 
-    def list_devices(self) -> list[dict[str, Any]]:
+    def list_devices_checked(self) -> tuple[bool, list[dict[str, Any]]]:
         try:
             data = self.request("GET", "/me/player/devices")
-            return list(data.get("devices") or [])
+            return True, list(data.get("devices") or [])
         except Exception:
-            return []
+            return False, []
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        _, devs = self.list_devices_checked()
+        return devs
 
     def get_player_state(self) -> dict[str, Any]:
         try:
@@ -2328,10 +2376,34 @@ class SpotifyDaemonState:
         if logged_in and self.playback_engine in ("soloist", "auto") and self.port > 0:
             self.ensure_soloist_active_async(initial_delay=0.8, allow_spotify_fallback=True)
 
+    def _wait_for_soloist_login(self, timeout_sec: float = 8.0) -> bool:
+        deadline = time.monotonic() + max(1.0, timeout_sec)
+        while time.monotonic() < deadline:
+            logged_in, _ = self.soloist.ws.auth_info()
+            if logged_in:
+                return True
+            if self.soloist._login_failed:
+                return False
+            time.sleep(0.35)
+        logged_in, _ = self.soloist.ws.auth_info()
+        return logged_in
+
     def _try_headless_activate_soloist(self, wait_sec: float = 12.0) -> tuple[bool, str | None]:
         """Try to activate Soloist ('Noctalia') silently without launching Spotify desktop."""
         if not self.webapi.is_authenticated():
             return False, None
+
+        # If Soloist failed initial login at boot (before Wi-Fi/VPN came up), restart it now!
+        logged_in, _ = self.soloist.ws.auth_info()
+        if not logged_in:
+            if not self.soloist.is_running():
+                self.soloist.start()
+            elif self.soloist.needs_login_restart():
+                self.soloist.restart()
+            if not self._wait_for_soloist_login(timeout_sec=min(8.0, max(3.0, wait_sec))):
+                # One more restart attempt if login failed transiently
+                self.soloist.restart()
+                self._wait_for_soloist_login(timeout_sec=6.0)
 
         # Ask Soloist itself to assert active Connect device over WS/ctl
         if self.soloist.ws.is_connected():
@@ -2339,10 +2411,13 @@ class SpotifyDaemonState:
         elif self.soloist.is_running():
             self.soloist.ctl("activate", timeout=2.5)
 
-        deadline = time.monotonic() + max(1.0, wait_sec)
+        deadline = time.monotonic() + max(1.5, wait_sec)
         dev_id: str | None = None
         while time.monotonic() < deadline:
-            devices = self.webapi.list_devices()
+            ok_net, devices = self.webapi.list_devices_checked()
+            if not ok_net:
+                time.sleep(1.0)
+                continue
             match = self._find_matching_device(devices, "soloist")
             if match and match.get("id"):
                 dev_id = str(match["id"])
@@ -2354,7 +2429,7 @@ class SpotifyDaemonState:
                 except Exception:
                     pass
                 time.sleep(1.0)
-                check_devs = self.webapi.list_devices()
+                _, check_devs = self.webapi.list_devices_checked()
                 check_match = self._find_matching_device(check_devs, "soloist")
                 if check_match and check_match.get("is_active"):
                     return True, dev_id
@@ -2365,12 +2440,15 @@ class SpotifyDaemonState:
         self,
         allow_spotify_fallback: bool = True,
         headless_wait_sec: float = 12.0,
+        network_wait_sec: float = 10.0,
     ) -> dict[str, Any]:
         """Ensure the Soloist device ('Noctalia') is active in Spotify Connect.
 
-        1. First attempts silent headless activation via Soloist + Web API transfer (no Spotify UI).
-        2. Only if headless activation fails (e.g. device not registered in cloud after reboot),
-           launches official Spotify desktop, waits for 'Noctalia', activates it, and closes Spotify.
+        1. Waits until Spotify Web API is actually reachable (handles slow Wi-Fi / Clash VPN at boot).
+        2. Restarts Soloist if it failed login before the network/VPN came up.
+        3. Attempts silent headless activation via Soloist + Web API transfer (no Spotify UI).
+        4. Only if headless activation still fails while network is up, launches official Spotify
+           desktop, selects 'Noctalia', and closes Spotify cleanly.
         """
         if self.playback_engine not in ("soloist", "auto"):
             return {"ok": False, "reason": "engine_not_soloist"}
@@ -2378,13 +2456,25 @@ class SpotifyDaemonState:
             return {"ok": False, "reason": "not_authenticated"}
         if not self.soloist.is_installed() or not self.soloist.has_api_key():
             return {"ok": False, "reason": "soloist_not_configured"}
+
+        # Phase 0: Wait for network / VPN (Clash Verge etc.) to reach Spotify API
+        net_deadline = time.monotonic() + max(1.0, network_wait_sec)
+        net_ok = False
+        while time.monotonic() < net_deadline:
+            net_ok, _ = self.webapi.list_devices_checked()
+            if net_ok:
+                break
+            time.sleep(1.5)
+        if not net_ok:
+            return {"ok": False, "reason": "network_unavailable"}
+
         if not self.soloist.is_running():
             try:
                 self.soloist.start()
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
-        # Step 1: Headless activation (never touches Spotify desktop)
+        # Phase 1 & 2: Auto-recover login + headless activation (never touches Spotify desktop)
         ok, dev_id = self._try_headless_activate_soloist(wait_sec=headless_wait_sec)
         if ok:
             with self._activate_lock:
@@ -2394,7 +2484,7 @@ class SpotifyDaemonState:
         if not allow_spotify_fallback:
             return {"ok": False, "deviceId": dev_id, "reason": "headless_failed"}
 
-        # Step 2: Fallback — launch Spotify desktop briefly to wake Connect, select Soloist, then close Spotify
+        # Phase 3: Fallback — launch Spotify desktop briefly to wake Connect, select Soloist, then close Spotify
         was_spotify_running = self.mpris.is_running()
         launched_by_us = False
         if not was_spotify_running:
@@ -2404,11 +2494,14 @@ class SpotifyDaemonState:
 
         activated = False
         try:
-            deadline = time.monotonic() + 18.0
+            deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline:
+                if self.soloist.needs_login_restart():
+                    self.soloist.restart()
+                    self._wait_for_soloist_login(timeout_sec=5.0)
                 if self.soloist.ws.is_connected():
                     self.soloist.ws.send_command("activate")
-                devices = self.webapi.list_devices()
+                _, devices = self.webapi.list_devices_checked()
                 match = self._find_matching_device(devices, "soloist")
                 if match and match.get("id"):
                     dev_id = str(match["id"])
@@ -2420,7 +2513,8 @@ class SpotifyDaemonState:
                     except Exception:
                         pass
                     time.sleep(1.0)
-                    check = self._find_matching_device(self.webapi.list_devices(), "soloist")
+                    _, check_devs = self.webapi.list_devices_checked()
+                    check = self._find_matching_device(check_devs, "soloist")
                     if check and check.get("is_active"):
                         activated = True
                         break
@@ -2459,18 +2553,23 @@ class SpotifyDaemonState:
             try:
                 if initial_delay > 0:
                     time.sleep(initial_delay)
-                # Retry gently if network isn't up yet immediately after PC boot
-                for attempt in range(3):
-                    res = self.ensure_soloist_active(
-                        allow_spotify_fallback=(allow_spotify_fallback and attempt == 2),
-                        headless_wait_sec=10.0 if attempt == 0 else 8.0,
-                    )
-                    if res.get("ok"):
-                        return
-                    # If Soloist isn't configured or Web API isn't logged in, stop retrying
-                    if res.get("reason") in ("engine_not_soloist", "not_authenticated", "soloist_not_configured"):
-                        return
-                    time.sleep(3.0)
+                # Wait patiently for Wi-Fi / Clash VPN at boot (up to ~75s total) before ever using fallback
+                res = self.ensure_soloist_active(
+                    allow_spotify_fallback=allow_spotify_fallback,
+                    headless_wait_sec=12.0,
+                    network_wait_sec=75.0,
+                )
+                if res.get("ok"):
+                    return
+                if res.get("reason") in ("engine_not_soloist", "not_authenticated", "soloist_not_configured"):
+                    return
+                # One retry if network appeared right at the boundary
+                time.sleep(4.0)
+                self.ensure_soloist_active(
+                    allow_spotify_fallback=allow_spotify_fallback,
+                    headless_wait_sec=10.0,
+                    network_wait_sec=15.0,
+                )
             except Exception:
                 pass
             finally:
@@ -3110,14 +3209,19 @@ class SpotifyDaemonState:
             return {"ok": True, "backend": "spicetify"}
 
         # Fast-path local Soloist WebSocket when playing a single URI (or collection/playlist URI directly)
-        if self._prefer_soloist_ctl() and uri and not context_uri and not uris:
-            if self.soloist.ws.send_command("play", uri=uri):
-                self.invalidate_now_playing()
-                return {"ok": True, "backend": "soloist-ws"}
-            ok, _ = self.soloist.ctl("play", uri)
-            if ok:
-                self.invalidate_now_playing()
-                return {"ok": True, "backend": "soloist"}
+        if self._prefer_soloist_ctl():
+            ws_logged_in, _ = self.soloist.ws.auth_info()
+            if not ws_logged_in and self.soloist.needs_login_restart():
+                self.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=8.0, network_wait_sec=5.0)
+                ws_logged_in, _ = self.soloist.ws.auth_info()
+            if ws_logged_in and uri and not context_uri and not uris:
+                if self.soloist.ws.send_command("play", uri=uri):
+                    self.invalidate_now_playing()
+                    return {"ok": True, "backend": "soloist-ws"}
+                ok, _ = self.soloist.ctl("play", uri)
+                if ok:
+                    self.invalidate_now_playing()
+                    return {"ok": True, "backend": "soloist"}
 
         if self.webapi.is_authenticated():
             dev_id = self.resolve_playback_device(allow_launch=True)
