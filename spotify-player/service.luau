@@ -35,7 +35,6 @@ local function syncConfigToDaemon()
     playbackEngine = common.playbackEngine(),
     soloistName = common.soloistName(),
     soloistApiKey = common.soloistApiKey(),
-    soloistAutoUpdate = common.soloistAutoUpdate(),
     autoLaunchSpotify = common.autoLaunchSpotify(),
   }, function(data, err)
     if err == nil and type(data) == "table" then
@@ -104,8 +103,6 @@ local function startDaemon()
     common.playbackEngine(),
     "--soloist-name",
     common.soloistName(),
-    "--soloist-auto-update",
-    common.soloistAutoUpdate() and "true" or "false",
     "--auto-launch-spotify",
     common.autoLaunchSpotify() and "true" or "false",
   }

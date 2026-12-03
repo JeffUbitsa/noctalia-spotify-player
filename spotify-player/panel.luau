@@ -2115,25 +2115,18 @@ local function buildSetupView()
       }))
     end
   end
-  table.insert(solButtons, ui.button({
-    key = "btn-sol-update",
-    text = tr("setup.soloist_update"),
-    glyph = "refresh",
-    variant = solInstalled and "outline" or "primary",
-    controlSize = "sm",
-    onClick = function()
-      common.httpPostJson("/api/soloist/update", { force = not solInstalled }, function(data, err)
-        if err ~= nil then
-          noctalia.notifyError(tr("title"), err)
-        elseif type(data) == "table" and data.updated then
-          noctalia.notify(tr("title"), tr("setup.soloist_updated"))
-          syncStatusAndData(false)
-        else
-          noctalia.notify(tr("title"), tr("setup.soloist_up_to_date"))
-        end
-      end)
-    end,
-  }))
+  if not solInstalled then
+    table.insert(solButtons, ui.button({
+      key = "btn-sol-docs",
+      text = tr("setup.soloist_install_docs"),
+      glyph = "external-link",
+      variant = "primary",
+      controlSize = "sm",
+      onClick = function()
+        common.httpPostJson("/api/open-url", { url = "https://developer.spotify.com/documentation/soloist" })
+      end,
+    }))
+  end
   table.insert(solButtons, ui.button({
     key = "btn-sol-get-key",
     text = tr("setup.soloist_get_key"),

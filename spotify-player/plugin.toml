@@ -5,16 +5,16 @@
 # Supports both direct local control via Spicetify WebSocket bridge (no Web API)
 # and official Spotify Web API (OAuth 2.0 PKCE) + instant local MPRIS control.
 
-id = "makes/spotify-player"
+id = "7-8-psih-7-8/spotify-player"
 name = "Spotify Player"
 version = "1.0.0"
 plugin_api = 51
-author = "makes"
+author = "7-8-PSIH-7-8"
 license = "MIT"
 dependencies = ["python3"]
-tags = ["music", "media", "launcher"]
+tags = ["music", "media", "launcher", "panel", "bar", "service"]
 icon = "brand-spotify"
-description = "Native Noctalia Spotify player with playlists, search, queue, synced lyrics, and dynamic wallpaper colors."
+description = "Native Spotify player with playlists, rich search, queue, track radio, synced lyrics, and dynamic wallpaper colors."
 
 [[setting]]
 key = "backend_mode"
@@ -80,14 +80,6 @@ type = "string"
 label_key = "settings.soloist_name.label"
 description_key = "settings.soloist_name.description"
 default = "Noctalia"
-visible_when = { key = "playback_engine", values = ["soloist", "auto"] }
-
-[[setting]]
-key = "soloist_auto_update"
-type = "bool"
-label_key = "settings.soloist_auto_update.label"
-description_key = "settings.soloist_auto_update.description"
-default = true
 visible_when = { key = "playback_engine", values = ["soloist", "auto"] }
 
 [[setting]]

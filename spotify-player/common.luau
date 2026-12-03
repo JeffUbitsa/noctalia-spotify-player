@@ -3,8 +3,8 @@
 
 local M = {}
 
-M.PLUGIN_ID = "makes/spotify-player"
-M.PANEL_ID = "makes/spotify-player:player"
+M.PLUGIN_ID = "7-8-psih-7-8/spotify-player"
+M.PANEL_ID = "7-8-psih-7-8/spotify-player:player"
 
 function M.daemonPort(): number
   local port = noctalia.getConfig("daemon_port")
@@ -68,10 +68,6 @@ function M.soloistApiKey(): string
     return noctalia.string.trim(key)
   end
   return ""
-end
-
-function M.soloistAutoUpdate(): boolean
-  return noctalia.getConfig("soloist_auto_update") ~= false
 end
 
 local RU_TO_LATIN_KEY: { [string]: string } = {

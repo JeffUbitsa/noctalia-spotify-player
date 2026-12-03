@@ -166,7 +166,6 @@ class DaemonTests(unittest.TestCase):
                 "",
                 playback_engine="soloist",
                 soloist_name="Noctalia",
-                soloist_auto_update=False,
             )
             devices = [
                 {"id": "dev-desk", "name": "arch-pc", "type": "Computer", "is_active": True},
@@ -249,7 +248,6 @@ class DaemonTests(unittest.TestCase):
                 "webapi",
                 "",
                 playback_engine="soloist",
-                soloist_auto_update=False,
             )
             st.remove_from_queue("spotify:track:bad1")
             self.assertTrue(st._should_auto_skip_removed("spotify:track:bad1", "buffering"))
@@ -351,7 +349,6 @@ class DaemonTests(unittest.TestCase):
                 "webapi",
                 "",
                 playback_engine="soloist",
-                soloist_auto_update=False,
             )
             st.webapi.is_authenticated = lambda: True  # type: ignore[method-assign]
             played: list[str] = []
@@ -412,7 +409,6 @@ class DaemonTests(unittest.TestCase):
                 "webapi",
                 "",
                 playback_engine="soloist",
-                soloist_auto_update=False,
             )
             # Simulate tracks injected by Smart Shuffle
             with st._smart_lock:
@@ -447,7 +443,6 @@ class DaemonTests(unittest.TestCase):
                 "",
                 playback_engine="soloist",
                 soloist_name="Noctalia",
-                soloist_auto_update=False,
             )
             st.webapi.is_authenticated = lambda: True  # type: ignore[method-assign]
             st.soloist.is_installed = lambda: True  # type: ignore[method-assign]

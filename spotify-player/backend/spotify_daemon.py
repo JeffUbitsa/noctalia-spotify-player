@@ -33,7 +33,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -49,7 +48,6 @@ from typing import Any
 SPOTIFY_API = "https://api.spotify.com/v1"
 SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
-SOLOIST_DOWNLOAD_URL = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
 SPOTIFY_SCOPES = " ".join([
     "user-read-playback-state",
     "user-modify-playback-state",
@@ -67,7 +65,6 @@ WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 COVER_MAX_BYTES = 80 * 1024 * 1024
 COVER_MAX_FILE = 4 * 1024 * 1024
-SOLOIST_UPDATE_CHECK_INTERVAL = 24 * 3600  # check once per day
 
 
 def atomic_write_json(path: Path, data: Any, private: bool = False) -> None:
@@ -745,7 +742,7 @@ class SoloistWsClient:
 
 
 class SoloistManager:
-    """Supervises official headless Spotify Soloist (PipeWire, Lossless) + auto-updater."""
+    """Supervises a user-installed headless Spotify Soloist binary (PipeWire, Lossless)."""
 
     def __init__(
         self,
@@ -756,7 +753,6 @@ class SoloistManager:
         events: EventBroadcaster,
         device_name: str = "Noctalia",
         api_key: str = "",
-        auto_update: bool = True,
     ) -> None:
         self.data_dir = data_dir / "soloist"
         self.cache_dir = cache_dir / "soloist"
@@ -767,11 +763,9 @@ class SoloistManager:
         self.ws_port = ws_port
         self.ws_addr = f"127.0.0.1:{ws_port}"
         self.device_name = device_name.strip() or "Noctalia"
-        self.auto_update = auto_update
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._last_line = ""
-        self._updating = False
         self._login_failed = False
         self._started_mono = 0.0
         self._meta: dict[str, Any] = read_json(self.meta_path) or {}
@@ -889,7 +883,6 @@ class SoloistManager:
         with self._lock:
             running = self._proc is not None and self._proc.poll() is None
             last_line = self._last_line
-            updating = self._updating
         version = str(self._meta.get("version") or "")
         if not version and self.is_installed():
             version = self.get_version()
@@ -915,8 +908,6 @@ class SoloistManager:
             "deviceName": self.device_name,
             "wsAddr": self.ws_addr,
             "version": version,
-            "autoUpdate": self.auto_update,
-            "updating": updating,
             "lastLine": last_line,
         }
 
@@ -924,11 +915,8 @@ class SoloistManager:
         self,
         device_name: str | None = None,
         api_key: str | None = None,
-        auto_update: bool | None = None,
     ) -> bool:
         changed = False
-        if auto_update is not None:
-            self.auto_update = bool(auto_update)
         if api_key and api_key.strip():
             old_hash = self._meta.get("api_key_hash")
             if self.save_api_key(api_key.strip()) and self._meta.get("api_key_hash") != old_hash:
@@ -945,96 +933,15 @@ class SoloistManager:
             self.start()
         return changed
 
-    def update_binary(self, force: bool = False) -> dict[str, Any]:
-        """Check Spotify CDN for a newer Soloist build (90-day expiry protection)."""
-        with self._lock:
-            if self._updating:
-                return {"ok": True, "updated": False, "detail": "Update already in progress"}
-            self._updating = True
-
-        was_running = self.is_running()
-        try:
-            head_req = urllib.request.Request(
-                SOLOIST_DOWNLOAD_URL,
-                method="HEAD",
-                headers={"User-Agent": "NoctaliaSpotifyPlayer/1.0"},
-            )
-            with urllib.request.urlopen(head_req, timeout=12) as resp:
-                remote_etag = (resp.headers.get("ETag") or "").strip('"')
-                remote_lm = resp.headers.get("Last-Modified") or ""
-
-            local_etag = str(self._meta.get("etag") or "")
-            if not force and self.is_installed() and remote_etag and remote_etag == local_etag:
-                self._meta["checked_at"] = time.time()
-                atomic_write_json(self.meta_path, self._meta, private=True)
-                return {"ok": True, "updated": False, "version": self._meta.get("version", "")}
-
-            self.local_bin.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="soloist-upd-") as tmp:
-                tar_path = Path(tmp) / "soloist.tar.gz"
-                dl_req = urllib.request.Request(
-                    SOLOIST_DOWNLOAD_URL,
-                    headers={"User-Agent": "NoctaliaSpotifyPlayer/1.0"},
-                )
-                with urllib.request.urlopen(dl_req, timeout=60) as resp:
-                    tar_path.write_bytes(resp.read())
-
-                extracted_bin: Path | None = None
-                with tarfile.open(tar_path, "r:gz") as tf:
-                    for member in tf.getmembers():
-                        if member.isfile() and os.path.basename(member.name) == "soloist":
-                            src = tf.extractfile(member)
-                            if src is not None:
-                                out_tmp = self.local_bin.with_suffix(".new")
-                                out_tmp.write_bytes(src.read())
-                                os.chmod(out_tmp, 0o755)
-                                extracted_bin = out_tmp
-                                break
-
-                if extracted_bin is None:
-                    raise RuntimeError("soloist binary not found in archive")
-
-                if was_running:
-                    self.stop()
-                os.replace(extracted_bin, self.local_bin)
-
-            version = self.get_version()
-            self._meta.update({
-                "etag": remote_etag,
-                "last_modified": remote_lm,
-                "checked_at": time.time(),
-                "version": version,
-            })
-            atomic_write_json(self.meta_path, self._meta, private=True)
-
-            if was_running:
-                self.start()
-            return {"ok": True, "updated": True, "version": version}
-        finally:
-            with self._lock:
-                self._updating = False
-
-    def maybe_check_update_async(self) -> None:
-        if not self.auto_update:
-            return
-        last_checked = float(self._meta.get("checked_at") or 0)
-        if self.is_installed() and (time.time() - last_checked) < SOLOIST_UPDATE_CHECK_INTERVAL:
-            return
-
-        def worker() -> None:
-            try:
-                self.update_binary(force=(not self.is_installed()))
-            except Exception:
-                pass
-
-        threading.Thread(target=worker, daemon=True).start()
-
     def start(self) -> dict[str, Any]:
         bin_path = self.binary_path()
         if not bin_path:
-            raise RuntimeError("Spotify Soloist не установлен. Нажмите «Обновить Soloist» во вкладке Подключение.")
+            raise RuntimeError(
+                "Spotify Soloist binary was not found on PATH or at ~/.local/bin/soloist. "
+                "Install it following https://developer.spotify.com/documentation/soloist."
+            )
         if not self.has_api_key():
-            raise RuntimeError("Не указан Spotify Soloist API Key в настройках плагина.")
+            raise RuntimeError("Spotify Soloist API Key is not set in plugin settings.")
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return self.info()
@@ -1097,14 +1004,6 @@ class SoloistManager:
                     self._last_line = line[:240]
                     if "login failed" in low:
                         self._login_failed = True
-                if "expired" in low and self.auto_update:
-                    threading.Thread(target=self._recover_expired, daemon=True).start()
-        except Exception:
-            pass
-
-    def _recover_expired(self) -> None:
-        try:
-            self.update_binary(force=True)
         except Exception:
             pass
 
@@ -2196,7 +2095,6 @@ class SpotifyDaemonState:
         playback_engine: str = "soloist",
         soloist_name: str = "Noctalia",
         soloist_api_key: str = "",
-        soloist_auto_update: bool = True,
         auto_launch_spotify: bool = True,
     ) -> None:
         self.data_dir = data_dir
@@ -2218,7 +2116,6 @@ class SpotifyDaemonState:
             events=self.events,
             device_name=soloist_name,
             api_key=soloist_api_key,
-            auto_update=soloist_auto_update,
         )
         self.lyrics = LyricsService(cache_dir)
         if client_id:
@@ -2248,7 +2145,6 @@ class SpotifyDaemonState:
 
         self.maybe_autostart_soloist()
         if port > 0:
-            self.soloist.maybe_check_update_async()
             self.ensure_soloist_active_async(initial_delay=1.5, allow_spotify_fallback=True)
 
     def maybe_autostart_soloist(self) -> None:
@@ -2457,11 +2353,6 @@ class SpotifyDaemonState:
         if not self.soloist.is_installed() or not self.soloist.has_api_key():
             return {"ok": False, "reason": "soloist_not_configured"}
 
-        # Wait briefly if Soloist auto-updater is actively replacing the binary
-        upd_deadline = time.monotonic() + 20.0
-        while self.soloist._updating and time.monotonic() < upd_deadline:
-            time.sleep(0.5)
-
         # Phase 0: Wait for network / VPN (Clash Verge etc.) to reach Spotify API
         net_deadline = time.monotonic() + max(1.0, network_wait_sec)
         net_ok = False
@@ -2607,26 +2498,30 @@ class SpotifyDaemonState:
 
         if engine == "soloist":
             if not self.soloist.is_installed():
-                raise RuntimeError("Spotify Soloist не установлен. Нажмите «Обновить Soloist» во вкладке Подключение.")
+                raise RuntimeError(
+                    "Spotify Soloist binary was not found on PATH or at ~/.local/bin/soloist. "
+                    "Install it following https://developer.spotify.com/documentation/soloist."
+                )
             if not self.soloist.has_api_key():
-                raise RuntimeError("Укажите Spotify Soloist API Key в настройках плагина.")
+                raise RuntimeError("Set your Spotify Soloist API Key in plugin settings.")
             if not self.soloist.is_running():
                 self.soloist.start()
             res = self.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=8.0)
             if res.get("deviceId"):
                 return str(res["deviceId"])
             raise RuntimeError(
-                f"Устройство Soloist «{self.soloist.device_name}» пока не привязано. Откройте Spotify на телефоне/ПК один раз и выберите «{self.soloist.device_name}» в списке устройств Connect."
+                f"Soloist device '{self.soloist.device_name}' is not paired yet. "
+                f"Open Spotify on your phone or desktop once and select '{self.soloist.device_name}' in Spotify Connect."
             )
 
         if engine == "spotify_desktop":
             if not self.auto_launch_spotify and not self.mpris.is_running():
-                raise RuntimeError("Официальный Spotify не запущен (автозапуск выключен в настройках).")
+                raise RuntimeError("Official Spotify desktop client is not running (auto-launch is disabled in settings).")
             self._launch_desktop_spotify()
             dev_id = self._wait_for_device("spotify_desktop", timeout_sec=15.0)
             if dev_id:
                 return dev_id
-            raise RuntimeError("Spotify запустился, но устройство не появилось в Spotify Connect за 15 с.")
+            raise RuntimeError("Spotify launched, but the device did not register in Spotify Connect within 15 seconds.")
 
         # auto mode
         if self.soloist.is_installed() and self.soloist.has_api_key():
@@ -3660,7 +3555,6 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                     state.soloist.configure(
                         device_name=body.get("soloistName") if isinstance(body.get("soloistName"), str) else None,
                         api_key=body.get("soloistApiKey") if isinstance(body.get("soloistApiKey"), str) else None,
-                        auto_update=body.get("soloistAutoUpdate") if "soloistAutoUpdate" in body else None,
                     )
                     if state.playback_engine == "spotify_desktop" and state.soloist.is_running():
                         state.soloist.stop()
@@ -3681,9 +3575,6 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                 elif path == "/api/soloist/stop":
                     state.soloist.stop()
                     self._send_json(200, state.soloist.info())
-                elif path == "/api/soloist/update":
-                    res = state.soloist.update_binary(force=bool(body.get("force")))
-                    self._send_json(200, res)
                 elif path == "/api/covers/resolve":
                     urls = body.get("urls") if isinstance(body.get("urls"), list) else []
                     paths: dict[str, str] = {}
@@ -3788,7 +3679,6 @@ def main() -> int:
     parser.add_argument("--playback-engine", default="soloist", choices=["soloist", "spotify_desktop", "auto"])
     parser.add_argument("--soloist-name", default="Noctalia")
     parser.add_argument("--soloist-api-key", default="")
-    parser.add_argument("--soloist-auto-update", default="true")
     parser.add_argument("--auto-launch-spotify", default="true")
     parser.add_argument(
         "--data-dir",
@@ -3809,7 +3699,6 @@ def main() -> int:
         playback_engine=args.playback_engine,
         soloist_name=args.soloist_name,
         soloist_api_key=args.soloist_api_key,
-        soloist_auto_update=(str(args.soloist_auto_update).lower() != "false"),
         auto_launch_spotify=(str(args.auto_launch_spotify).lower() != "false"),
     )
 
