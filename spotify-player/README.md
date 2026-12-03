@@ -10,6 +10,12 @@ Native Noctalia Shell player for Spotify with wallpaper-driven dynamic colors, p
 | Entries | Bar widget: `bar`; panel: `player`; service: `service`; launcher provider: `search` |
 | Launcher Prefix | `/sp` |
 
+## Screenshots
+
+![Spotify Player search view and bar widget](screenshots/search.webp)
+
+![Spotify Player synced lyrics view](screenshots/lyrics.webp)
+
 ## Requirements
 
 - Install `python3` on `PATH` (standard library only; no third-party Python packages are required).

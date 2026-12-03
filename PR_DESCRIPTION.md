@@ -9,6 +9,12 @@ Adds **Spotify Player**, a native Noctalia Shell v5 Spotify client with dynamic 
 - **Launcher provider (`search`, `/sp`):** Search Spotify tracks and play or queue (`+ `) directly from the launcher.
 - **Background service (`service`):** Supervises the local stdlib-only Python helper daemon (`backend/spotify_daemon.py`), streams real-time playback events over loopback NDJSON, and pre-caches cover art and lyrics.
 
+## Screenshots
+
+![Spotify Player search view and bar widget](https://raw.githubusercontent.com/7-8-PSIH-7-8/community-plugins/add-spotify-player/spotify-player/screenshots/search.webp)
+
+![Spotify Player synced lyrics view](https://raw.githubusercontent.com/7-8-PSIH-7-8/community-plugins/add-spotify-player/spotify-player/screenshots/lyrics.webp)
+
 ## Security & Side-Effects Disclosure
 
 ### Network Calls
