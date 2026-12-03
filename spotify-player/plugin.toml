@@ -5,11 +5,11 @@
 # Supports both direct local control via Spicetify WebSocket bridge (no Web API)
 # and official Spotify Web API (OAuth 2.0 PKCE) + instant local MPRIS control.
 
-id = "7-8-psih-7-8/spotify-player"
+id = "jeffubitsa/spotify-player"
 name = "Spotify Player"
 version = "1.0.0"
 plugin_api = 51
-author = "7-8-PSIH-7-8"
+author = "JeffUbitsa"
 license = "MIT"
 dependencies = ["python3"]
 tags = ["music", "media", "launcher", "panel", "bar", "service"]

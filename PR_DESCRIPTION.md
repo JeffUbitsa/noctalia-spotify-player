@@ -1,4 +1,4 @@
-# Add `7-8-psih-7-8/spotify-player`
+# Add `jeffubitsa/spotify-player`
 
 ## Summary
 
@@ -11,9 +11,9 @@ Adds **Spotify Player**, a native Noctalia Shell v5 Spotify client with dynamic 
 
 ## Screenshots
 
-![Spotify Player search view and bar widget](https://raw.githubusercontent.com/7-8-PSIH-7-8/community-plugins/add-spotify-player/spotify-player/screenshots/search.webp)
+![Spotify Player search view and bar widget](https://raw.githubusercontent.com/JeffUbitsa/community-plugins/add-spotify-player/spotify-player/screenshots/search.webp)
 
-![Spotify Player synced lyrics view](https://raw.githubusercontent.com/7-8-PSIH-7-8/community-plugins/add-spotify-player/spotify-player/screenshots/lyrics.webp)
+![Spotify Player synced lyrics view](https://raw.githubusercontent.com/JeffUbitsa/community-plugins/add-spotify-player/spotify-player/screenshots/lyrics.webp)
 
 ## Security & Side-Effects Disclosure
 

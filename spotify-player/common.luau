@@ -3,8 +3,8 @@
 
 local M = {}
 
-M.PLUGIN_ID = "7-8-psih-7-8/spotify-player"
-M.PANEL_ID = "7-8-psih-7-8/spotify-player:player"
+M.PLUGIN_ID = "jeffubitsa/spotify-player"
+M.PANEL_ID = "jeffubitsa/spotify-player:player"
 
 function M.daemonPort(): number
   local port = noctalia.getConfig("daemon_port")

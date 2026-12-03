@@ -6,7 +6,7 @@ Native Noctalia Shell player for Spotify with wallpaper-driven dynamic colors, p
 
 | Field | Value |
 | --- | --- |
-| ID | `7-8-psih-7-8/spotify-player` |
+| ID | `jeffubitsa/spotify-player` |
 | Entries | Bar widget: `bar`; panel: `player`; service: `service`; launcher provider: `search` |
 | Launcher Prefix | `/sp` |
 
@@ -37,7 +37,7 @@ Add the `bar` widget to a Noctalia bar in Settings. Left-click opens the player 
 Open or toggle the floating player panel from a compositor keybinding or terminal:
 
 ```sh
-noctalia msg panel-toggle 7-8-psih-7-8/spotify-player:player
+noctalia msg panel-toggle jeffubitsa/spotify-player:player
 ```
 
 Inside the panel:
@@ -80,10 +80,10 @@ Type `/sp` in the Noctalia launcher to search and control Spotify:
 Send playback or toggle commands directly to the background `service` entry:
 
 ```sh
-noctalia msg plugin 7-8-psih-7-8/spotify-player:service all toggle
-noctalia msg plugin 7-8-psih-7-8/spotify-player:service all play-pause
-noctalia msg plugin 7-8-psih-7-8/spotify-player:service all next
-noctalia msg plugin 7-8-psih-7-8/spotify-player:service all previous
+noctalia msg plugin jeffubitsa/spotify-player:service all toggle
+noctalia msg plugin jeffubitsa/spotify-player:service all play-pause
+noctalia msg plugin jeffubitsa/spotify-player:service all next
+noctalia msg plugin jeffubitsa/spotify-player:service all previous
 ```
 
 ## Notes
