@@ -1,0 +1,18 @@
+# Noctalia plugins catalog for JeffUbitsa/noctalia-spotify-player
+# Enables direct installation without the official Noctalia repository:
+#   noctalia msg plugins source add spotify-player git https://github.com/JeffUbitsa/noctalia-spotify-player
+#   noctalia msg plugins enable jeffubitsa/spotify-player
+
+[[plugin]]
+id = "jeffubitsa/spotify-player"
+name = "Spotify Player"
+version = "1.0.0"
+updated_at = 1796406752
+added_at = 1796406752
+author = "JeffUbitsa"
+license = "MIT"
+icon = "brand-spotify"
+description = "Native Spotify player with playlists, rich search, queue, track radio, synced lyrics, and dynamic wallpaper colors."
+deprecated = false
+plugin_api = 51
+tags = ["music", "media", "launcher", "panel", "bar", "service"]
