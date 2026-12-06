@@ -93,6 +93,8 @@ local contextTracks = {}
 local frameAccumMs = 0
 local coverRetryPending = false
 local coverRetryTimerMs = 0
+local startupRetryAtMs = 0
+local startupRetryCount = 0
 local lastObservedTrackId = ""
 local frameTickEnabled = false
 
@@ -591,6 +593,29 @@ local function syncStatusAndData(autoOpenSetup: boolean)
   end)
 end
 
+local function isTransientNetError(err: any): boolean
+  local s = string.lower(tostring(err or ""))
+  return string.find(s, "temporary network", 1, true) ~= nil
+    or string.find(s, "urlopen", 1, true) ~= nil
+    or string.find(s, "ssl", 1, true) ~= nil
+    or string.find(s, "eof", 1, true) ~= nil
+    or string.find(s, "timed out", 1, true) ~= nil
+    or string.find(s, "timeout", 1, true) ~= nil
+    or string.find(s, "connection", 1, true) ~= nil
+    or string.find(s, "network", 1, true) ~= nil
+end
+
+local function scheduleStartupRetry()
+  if startupRetryCount >= 12 then
+    return
+  end
+  startupRetryCount += 1
+  local target = noctalia.nowMs() + 3000
+  if startupRetryAtMs == 0 or target < startupRetryAtMs then
+    startupRetryAtMs = target
+  end
+end
+
 loadPlaylists = function()
   if activeBackend() == "none" then
     return
@@ -605,6 +630,8 @@ loadPlaylists = function()
       if hasUncachedCovers(playlists) then
         scheduleCoverRefresh()
       end
+    elseif #playlists == 0 and isTransientNetError(err) then
+      scheduleStartupRetry()
     end
     render()
   end)
@@ -633,11 +660,18 @@ loadLiked = function(append: boolean)
   common.httpGetJson(`/api/liked?limit=50&offset={offset}`, function(data, err)
     tracksLoading = false
     if err ~= nil or type(data) ~= "table" then
-      contentError = tostring(err or "Failed to load liked tracks")
+      if not append and #trackList == 0 and isTransientNetError(err) and startupRetryCount < 12 then
+        scheduleStartupRetry()
+        contentError = ""
+      else
+        contentError = tostring(err or "Failed to load liked tracks")
+      end
       trackListRev += 1
       render()
       return
     end
+    startupRetryCount = 0
+    startupRetryAtMs = 0
     local incoming = type(data.tracks) == "table" and data.tracks or {}
     for _, t in ipairs(incoming) do
       local u = normalizeTrackUri(t.uri or t.id)
@@ -955,13 +989,14 @@ end
 
 local function buildSidebar()
   local selId = selectedPlaylist ~= nil and tostring(selectedPlaylist.id or "") or ""
-  local key = `{activeView}|{selId}|{playlistsRev}|{if playlistsLoading then "1" else "0"}|{activeBackend()}|{cornerRadiusScale}`
+  local retryingPl = startupRetryAtMs > 0 and #playlists == 0
+  local key = `{activeView}|{selId}|{playlistsRev}|{if playlistsLoading then "1" else "0"}|{if retryingPl then "1" else "0"}|{activeBackend()}|{cornerRadiusScale}`
   if key == cachedSidebarKey and cachedSidebarNode ~= nil then
     return cachedSidebarNode
   end
 
   local playlistNodes = {}
-  if playlistsLoading and #playlists == 0 then
+  if (playlistsLoading or retryingPl) and #playlists == 0 then
     table.insert(playlistNodes, ui.label({
       text = tr("common.loading"),
       fontSize = 12,
@@ -1173,7 +1208,22 @@ local function buildTrackListView(playingTrackId: string)
       variant = "primary",
       controlSize = "sm",
       onClick = function()
-        if trackListContextUri ~= "" then
+        if activeView == "liked" and #trackList > 0 then
+          local likedUris = {}
+          local cap = math.min(#trackList, 100)
+          for j = 1, cap do
+            local u = tostring(trackList[j].uri or "")
+            if u ~= "" then
+              table.insert(likedUris, u)
+            end
+          end
+          playTrack(
+            tostring(trackList[1].uri or ""),
+            trackListContextUri ~= "" and trackListContextUri or nil,
+            nil,
+            likedUris
+          )
+        elseif trackListContextUri ~= "" then
           playTrack(trackListContextUri, nil)
         elseif #trackList > 0 then
           playTrack(tostring(trackList[1].uri or ""), nil)
@@ -1183,7 +1233,8 @@ local function buildTrackListView(playingTrackId: string)
   end
 
   local totalLoaded = #trackList
-  local rowsCacheKey = `{activeView}|{trackListRev}|{likedRev}|{playingTrackId}|{if tracksLoading then "1" else "0"}|{if trackListHasMore then "1" else "0"}|{contentError}`
+  local retryingLoad = startupRetryAtMs > 0 and totalLoaded == 0 and contentError == ""
+  local rowsCacheKey = `{activeView}|{trackListRev}|{likedRev}|{playingTrackId}|{if tracksLoading then "1" else "0"}|{if retryingLoad then "1" else "0"}|{if trackListHasMore then "1" else "0"}|{contentError}`
 
   local rows
   if rowsCacheKey == cachedTracksKey and cachedTracksRows ~= nil then
@@ -1192,7 +1243,7 @@ local function buildTrackListView(playingTrackId: string)
     rows = {}
     if contentError ~= "" then
       table.insert(rows, ui.label({ text = contentError, color = "error", fontSize = 13 }))
-    elseif tracksLoading and totalLoaded == 0 then
+    elseif (tracksLoading or retryingLoad) and totalLoaded == 0 then
       table.insert(rows, ui.label({ text = tr("common.loading"), color = "on_surface_variant", fontSize = 13 }))
     elseif totalLoaded == 0 then
       table.insert(rows, ui.label({ text = tr("tracks.empty"), color = "on_surface_variant", fontSize = 13 }))
@@ -2784,6 +2835,8 @@ function onOpen(context: string?)
   end
 
   panel.setWantsSecondTicks(true)
+  startupRetryAtMs = 0
+  startupRetryCount = 0
   updateTickMode()
   syncStatusAndData(ctx == "")
   if activeView == "liked" and likedDirty and activeBackend() ~= "none" then
@@ -2827,10 +2880,25 @@ function onClose()
   volSentVal2 = -1
   hoveredTrackKey = nil
   hoveredPlaylistId = nil
+  startupRetryAtMs = 0
+  startupRetryCount = 0
 end
 
 function update()
   updateTickMode()
+  if startupRetryAtMs > 0 and noctalia.nowMs() >= startupRetryAtMs then
+    startupRetryAtMs = 0
+    if not daemonUp then
+      syncStatusAndData(false)
+    elseif activeBackend() ~= "none" then
+      if #playlists == 0 and not playlistsLoading then
+        loadPlaylists()
+      end
+      if activeView == "liked" and #trackList == 0 and not tracksLoading then
+        loadLiked(false)
+      end
+    end
+  end
   local cur = common.currentPlayer(remotePlayer)
   local tid = (cur ~= nil and tostring(cur.trackId or "")) or ""
   if tid ~= lastObservedTrackId then

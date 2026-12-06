@@ -519,6 +519,90 @@ class DaemonTests(unittest.TestCase):
             mc.is_running = lambda: False  # type: ignore[method-assign]
             self.assertTrue(mc.quit())
 
+    def test_ssl_eof_retry_and_collection_play_and_403_handling(self) -> None:
+        import ssl
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = sd.SpotifyWebApiClient(Path(tmp), 19731)
+            api._tokens = {
+                "access_token": "tok_ok",
+                "refresh_token": "ref_ok",
+                "expires_at": time.time() + 3600,
+                "client_id": "cid",
+            }
+
+            # 1. Transient SSLEOFError during VPN startup retries automatically and succeeds
+            attempts = {"n": 0}
+
+            class FakeResp:
+                status = 200
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def read(self):
+                    return b'{"ok": true}'
+
+            def fake_urlopen(req, timeout=12):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise urllib.error.URLError(ssl.SSLEOFError("EOF occurred in violation of protocol"))
+                return FakeResp()
+
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+                 mock.patch("time.sleep", return_value=None):
+                res = api.request("GET", "/me/tracks")
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(attempts["n"], 3)
+
+            # 2. Playing Liked Songs via uri="spotify:user:u1:collection" expands to track uris upfront
+            sent_calls: list[tuple[str, str, dict | None, object]] = []
+            api.get_liked_tracks = lambda limit=50, offset=0: {  # type: ignore[method-assign]
+                "tracks": [{"uri": "spotify:track:L1"}, {"uri": "spotify:track:L2"}]
+            }
+            def fake_req(method, path, query=None, json_body=None):
+                sent_calls.append((method, path, query, json_body))
+                return {}
+            api.request = fake_req  # type: ignore[method-assign]
+            api.play(uri="spotify:user:u1:collection", device_id="dev1")
+            self.assertEqual(len(sent_calls), 1)
+            self.assertEqual(sent_calls[0][1], "/me/player/play")
+            self.assertEqual(sent_calls[0][3], {"uris": ["spotify:track:L1", "spotify:track:L2"]})
+
+            # 3. player_action("toggle") & ("previous") gracefully handle 403 Restriction violated
+            st = sd.SpotifyDaemonState(
+                port=19731,
+                data_dir=Path(tmp),
+                cache_dir=Path(tmp) / "cache",
+                mode="webapi",
+                client_id="cid",
+                playback_engine="spotify_desktop",
+            )
+            st.mpris.is_running = lambda: False  # type: ignore[method-assign]
+            st.soloist.is_running = lambda: False  # type: ignore[method-assign]
+            st.webapi.is_authenticated = lambda: True  # type: ignore[method-assign]
+            st.resolve_playback_device = lambda allow_launch=True: "dev1"  # type: ignore[method-assign]
+            st.get_now_playing = lambda force=False: {"isPlaying": True}  # type: ignore[method-assign]
+            st.webapi.get_player_state = lambda: {"is_playing": False}  # type: ignore[method-assign]
+
+            prev_calls: list[tuple[str, str, dict | None]] = []
+            def fake_action_req(method, path, query=None, json_body=None):
+                prev_calls.append((method, path, query))
+                if path in ("/me/player/pause", "/me/player/previous"):
+                    raise RuntimeError("Spotify API 403: Player command failed: Restriction violated")
+                return {}
+            st.webapi.request = fake_action_req  # type: ignore[method-assign]
+
+            res_toggle = st.player_action("toggle", {})
+            self.assertTrue(res_toggle["ok"])
+            self.assertEqual(res_toggle["via"], "webapi-synced")
+
+            res_prev = st.player_action("previous", {})
+            self.assertTrue(res_prev["ok"])
+            self.assertEqual(res_prev["via"], "webapi-restart")
+            self.assertTrue(any(p == "/me/player/seek" for _, p, _ in prev_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,7 @@ import argparse
 import base64
 import hashlib
 import html
+import http.client
 import json
 import os
 import re
@@ -30,6 +31,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -1352,6 +1354,7 @@ class SpotifyWebApiClient:
         self.config_path = data_dir / "webapi_config.json"
         self._user_id = ""
         self._lock = threading.Lock()
+        self._token_lock = threading.Lock()
         self._tokens: dict[str, Any] = read_json(self.token_path) or {}
         self._cfg: dict[str, Any] = read_json(self.config_path) or {}
         self._pending_auth: dict[str, Any] | None = None
@@ -1427,6 +1430,56 @@ class SpotifyWebApiClient:
                 opened = False
         return {"authUrl": auth_url, "redirectUri": self.redirect_uri, "opened": opened}
 
+    @staticmethod
+    def _is_transient_transport_error(exc: BaseException) -> bool:
+        if isinstance(exc, urllib.error.HTTPError):
+            return False
+        return isinstance(
+            exc,
+            (
+                urllib.error.URLError,
+                ssl.SSLError,
+                TimeoutError,
+                socket.timeout,
+                ConnectionError,
+                http.client.HTTPException,
+                OSError,
+            ),
+        )
+
+    def _urlopen_with_retry(
+        self,
+        req: urllib.request.Request,
+        timeout: float = 12.0,
+        retries: int = 4,
+        retry_5xx: bool = False,
+    ) -> tuple[int, bytes]:
+        last_exc: BaseException | None = None
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return int(resp.status), resp.read()
+            except urllib.error.HTTPError as exc:
+                if retry_5xx and exc.code in (500, 502, 503, 504) and attempt < attempts - 1:
+                    last_exc = exc
+                    time.sleep(0.45 * (2 ** attempt))
+                    continue
+                raise
+            except Exception as exc:
+                if self._is_transient_transport_error(exc):
+                    last_exc = exc
+                    if attempt < attempts - 1:
+                        time.sleep(0.45 * (2 ** attempt))
+                        continue
+                    raise RuntimeError(
+                        "Temporary network/VPN interruption while connecting to Spotify. Retrying..."
+                    ) from exc
+                raise
+        raise RuntimeError(
+            f"Temporary network/VPN interruption while connecting to Spotify: {last_exc}"
+        )
+
     def finish_pkce_callback(self, code: str, state: str) -> tuple[bool, str]:
         with self._lock:
             pending = self._pending_auth
@@ -1447,8 +1500,8 @@ class SpotifyWebApiClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                token_data = json.loads(resp.read().decode("utf-8"))
+            _, raw = self._urlopen_with_retry(req, timeout=12, retries=3, retry_5xx=True)
+            token_data = json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
             return False, f"Spotify token exchange failed ({exc.code}): {err_body}"
@@ -1475,38 +1528,48 @@ class SpotifyWebApiClient:
         expires_at = float(tokens.get("expires_at") or 0)
         if access and time.time() < expires_at - 45:
             return access
-        refresh = tokens.get("refresh_token")
-        cid = tokens.get("client_id") or self.get_client_id()
-        if not refresh or not cid:
-            raise RuntimeError("Not authenticated with Spotify Web API")
-        body = urllib.parse.urlencode({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh,
-            "client_id": cid,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            SPOTIFY_TOKEN_URL,
-            data=body,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Token refresh failed ({exc.code}): {detail}") from exc
-        new_tokens = {
-            "access_token": data["access_token"],
-            "refresh_token": data.get("refresh_token") or refresh,
-            "expires_at": time.time() + int(data.get("expires_in", 3600)),
-            "client_id": cid,
-            "scope": data.get("scope") or tokens.get("scope", ""),
-        }
-        with self._lock:
-            self._tokens = new_tokens
-            atomic_write_json(self.token_path, new_tokens, private=True)
-        return new_tokens["access_token"]
+
+        # Serialize refresh calls so parallel boot requests (playlists + liked + status)
+        # do not race on accounts.spotify.com while VPN/network is coming up.
+        with self._token_lock:
+            with self._lock:
+                tokens = dict(self._tokens)
+            access = tokens.get("access_token")
+            expires_at = float(tokens.get("expires_at") or 0)
+            if access and time.time() < expires_at - 45:
+                return access
+            refresh = tokens.get("refresh_token")
+            cid = tokens.get("client_id") or self.get_client_id()
+            if not refresh or not cid:
+                raise RuntimeError("Not authenticated with Spotify Web API")
+            body = urllib.parse.urlencode({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh,
+                "client_id": cid,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                SPOTIFY_TOKEN_URL,
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            try:
+                _, raw = self._urlopen_with_retry(req, timeout=12, retries=4, retry_5xx=True)
+                data = json.loads(raw.decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"Token refresh failed ({exc.code}): {detail}") from exc
+            new_tokens = {
+                "access_token": data["access_token"],
+                "refresh_token": data.get("refresh_token") or refresh,
+                "expires_at": time.time() + int(data.get("expires_in", 3600)),
+                "client_id": cid,
+                "scope": data.get("scope") or tokens.get("scope", ""),
+            }
+            with self._lock:
+                self._tokens = new_tokens
+                atomic_write_json(self.token_path, new_tokens, private=True)
+            return new_tokens["access_token"]
 
     def request(
         self,
@@ -1538,16 +1601,21 @@ class SpotifyWebApiClient:
             data = b""
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        is_get = method.upper() == "GET"
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                raw = resp.read()
-                if resp.status == 204 or not raw or not raw.strip():
-                    return {}
-                text = raw.decode("utf-8", errors="replace").strip()
-                try:
-                    return json.loads(text)
-                except ValueError:
-                    return {"ok": True, "raw": text}
+            status_code, raw = self._urlopen_with_retry(
+                req,
+                timeout=12,
+                retries=4 if is_get else 3,
+                retry_5xx=is_get,
+            )
+            if status_code == 204 or not raw or not raw.strip():
+                return {}
+            text = raw.decode("utf-8", errors="replace").strip()
+            try:
+                return json.loads(text)
+            except ValueError:
+                return {"ok": True, "raw": text}
         except urllib.error.HTTPError as exc:
             if exc.code == 429:
                 retry_after = exc.headers.get("Retry-After", "10")
@@ -1897,15 +1965,22 @@ class SpotifyWebApiClient:
     ) -> None:
         query = {"device_id": device_id} if device_id else None
         effective_context = context_uri
+        if not effective_context and isinstance(uri, str) and uri.endswith(":collection"):
+            effective_context = uri
+            uri = None
         is_collection = isinstance(effective_context, str) and effective_context.endswith(":collection")
         clean_uris = [str(u) for u in (uris or []) if isinstance(u, str) and u.startswith("spotify:track:")]
+        if is_collection and not clean_uris:
+            # Spotify Web API rejects spotify:user:<id>:collection with 403 Restriction violated;
+            # resolve Liked Songs tracks upfront and play them directly as a track URI list.
+            liked = self.get_liked_tracks(limit=50, offset=0)
+            clean_uris = [str(t["uri"]) for t in liked.get("tracks") or [] if t.get("uri")]
         if not effective_context and not clean_uris and uri and uri.startswith("spotify:track:") and album_uri:
             effective_context = album_uri
 
         body: dict[str, Any] = {}
         if is_collection and clean_uris:
-            # Spotify Web API rejects spotify:user:<id>:collection as context_uri;
-            # play the Liked Songs track list directly so Shuffle stays strictly inside Liked Songs.
+            # Play the Liked Songs track list directly so Shuffle stays strictly inside Liked Songs.
             if uri and uri.startswith("spotify:track:") and uri not in clean_uris:
                 clean_uris = [uri, *clean_uris[:99]]
             body["uris"] = clean_uris[:100]
@@ -1928,20 +2003,9 @@ class SpotifyWebApiClient:
         try:
             self.request("PUT", "/me/player/play", query, body if body else None)
         except RuntimeError as exc:
-            if is_collection and not clean_uris and ("400" in str(exc) or "403" in str(exc) or "404" in str(exc)):
-                liked = self.get_liked_tracks(limit=50, offset=0)
-                fallback_uris = [str(t["uri"]) for t in liked.get("tracks") or [] if t.get("uri")]
-                if uri and uri.startswith("spotify:track:") and uri not in fallback_uris:
-                    fallback_uris = [uri, *fallback_uris]
-                if fallback_uris:
-                    fb_body: dict[str, Any] = {"uris": fallback_uris[:100]}
-                    if uri and uri.startswith("spotify:track:"):
-                        fb_body["offset"] = {"uri": uri}
-                    self.request("PUT", "/me/player/play", query, fb_body)
-                    return
             if device_id and ("403" in str(exc) or "404" in str(exc)):
                 self.transfer_playback(device_id, play=False)
-                time.sleep(0.4)
+                time.sleep(0.7)
                 if "uris" in body and len(body["uris"]) == 1 and uri and uri.startswith("spotify:track:"):
                     tid = uri.split(":")[-1]
                     try:
@@ -3115,7 +3179,7 @@ class SpotifyDaemonState:
             if not ws_logged_in and self.soloist.needs_login_restart():
                 self.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=8.0, network_wait_sec=5.0)
                 ws_logged_in, _ = self.soloist.ws.auth_info()
-            if ws_logged_in and uri and not context_uri and not uris:
+            if ws_logged_in and uri and not uri.endswith(":collection") and not context_uri and not uris:
                 if self.soloist.ws.send_command("play", uri=uri):
                     self.invalidate_now_playing()
                     return {"ok": True, "backend": "soloist-ws"}
@@ -3166,10 +3230,27 @@ class SpotifyDaemonState:
             if self.webapi.is_authenticated():
                 dev_id = self.resolve_playback_device(allow_launch=(not np.get("isPlaying")))
                 query = {"device_id": dev_id} if dev_id else None
-                if np.get("isPlaying"):
-                    self.webapi.request("PUT", "/me/player/pause", query)
-                else:
-                    self.webapi.request("PUT", "/me/player/play", query)
+                want_pause = bool(np.get("isPlaying"))
+                endpoint = "/me/player/pause" if want_pause else "/me/player/play"
+                try:
+                    self.webapi.request("PUT", endpoint, query)
+                except RuntimeError as exc:
+                    if "403" in str(exc) and "Restriction violated" in str(exc):
+                        # Spotify returns 403 Restriction violated if player state just flipped
+                        # (already paused/playing) or Connect handoff is still settling.
+                        fresh = self.webapi.get_player_state()
+                        fresh_playing = bool(fresh.get("is_playing")) if fresh else None
+                        if fresh_playing is not None and fresh_playing == (not want_pause):
+                            self.invalidate_now_playing()
+                            return {"ok": True, "via": "webapi-synced"}
+                        if dev_id:
+                            try:
+                                self.webapi.transfer_playback(dev_id, play=(not want_pause))
+                                self.invalidate_now_playing()
+                                return {"ok": True, "via": "webapi-transfer"}
+                            except Exception:
+                                pass
+                    raise
                 self.invalidate_now_playing()
                 return {"ok": True, "via": "webapi"}
 
@@ -3201,7 +3282,22 @@ class SpotifyDaemonState:
                     return {"ok": True, "via": "soloist"}
             if self.webapi.is_authenticated():
                 dev_id = self.resolve_playback_device(allow_launch=False)
-                self.webapi.request("POST", "/me/player/previous", {"device_id": dev_id} if dev_id else None)
+                q_prev = {"device_id": dev_id} if dev_id else None
+                try:
+                    self.webapi.request("POST", "/me/player/previous", q_prev)
+                except RuntimeError as exc:
+                    if "403" in str(exc) and "Restriction violated" in str(exc):
+                        # At the start of a playlist/radio Spotify rejects previous with 403; restart track instead.
+                        q_seek: dict[str, Any] = {"position_ms": 0}
+                        if dev_id:
+                            q_seek["device_id"] = dev_id
+                        try:
+                            self.webapi.request("PUT", "/me/player/seek", q_seek)
+                            self.invalidate_now_playing()
+                            return {"ok": True, "via": "webapi-restart"}
+                        except Exception:
+                            pass
+                    raise
                 self.invalidate_now_playing()
                 return {"ok": True, "via": "webapi"}
 

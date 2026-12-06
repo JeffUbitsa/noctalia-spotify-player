@@ -7,7 +7,7 @@
 
 id = "jeffubitsa/spotify-player"
 name = "Spotify Player"
-version = "1.0.0"
+version = "1.0.1"
 plugin_api = 51
 author = "JeffUbitsa"
 license = "MIT"
