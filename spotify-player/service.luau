@@ -302,6 +302,8 @@ function onIpc(event: string, _payload: string?)
   elseif event == "refresh" then
     pollDaemonStatus()
     pollRemotePlayer()
+  elseif event == "restart" then
+    common.restartPluginAndDaemon()
   end
 end
 

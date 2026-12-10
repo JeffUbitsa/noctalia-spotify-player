@@ -681,6 +681,37 @@ class DaemonTests(unittest.TestCase):
             info = st.soloist.start()
             self.assertTrue(info["running"])
 
+            # Verify SoloistWsClient suppresses stale old-track events while switching tracks
+            published: list[dict] = []
+            st.soloist.ws.events.publish = lambda ev, data: published.append(dict(data))  # type: ignore[method-assign]
+            st.soloist.ws._snapshot = {
+                "active": True,
+                "isPlaying": True,
+                "status": "Playing",
+                "uri": "spotify:track:OLD1",
+                "trackId": "OLD1",
+                "durationMs": 200000,
+                "basePositionMs": 10000,
+                "positionMs": 10000,
+                "speed": 1.0,
+            }
+            st.soloist.ws._snapshot_mono = time.monotonic()
+            st.soloist.ws.set_expected_track("spotify:track:NEW2", ttl=5.0)
+            # Stale position_sync and playback_changed for OLD1 must NOT be published
+            st.soloist.ws._handle_frame(json.dumps({"type": "position_sync", "position_ms": 12000, "speed": 1.0}))
+            st.soloist.ws._handle_frame(json.dumps({"type": "playback_changed", "status": "paused"}))
+            self.assertEqual(len(published), 0)
+            # Once NEW2 playback_state arrives, it clears the guard and publishes immediately
+            st.soloist.ws._handle_frame(json.dumps({
+                "type": "playback_state",
+                "status": "playing",
+                "is_active": True,
+                "item": {"uri": "spotify:track:NEW2", "decorations": {"identity": {"name": "New Song"}}},
+                "position": {"position_ms": 0, "speed": 1.0},
+            }))
+            self.assertEqual(len(published), 1)
+            self.assertEqual(published[0]["trackId"], "NEW2")
+
 
 if __name__ == "__main__":
     unittest.main()

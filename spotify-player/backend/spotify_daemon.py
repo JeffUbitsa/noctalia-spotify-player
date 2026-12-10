@@ -280,10 +280,27 @@ class SoloistWsClient:
         self._snapshot: dict[str, Any] = {}
         self._snapshot_mono = 0.0
         self._smart_shuffle = False
+        self._expected_uri = ""
+        self._expected_until = 0.0
         self._thread: threading.Thread | None = None
         self.on_track_loading: Any = None
         self.on_track_started: Any = None
         self.on_auth_state: Any = None
+
+    def set_expected_track(self, uri: str, ttl: float = 5.0) -> None:
+        if not uri or not uri.startswith("spotify:track:"):
+            return
+        with self._lock:
+            self._expected_uri = uri
+            self._expected_until = time.monotonic() + max(0.5, ttl)
+
+    def _is_stale_for_expected_locked(self, snap_uri: str) -> bool:
+        if not self._expected_uri or time.monotonic() >= self._expected_until:
+            return False
+        if snap_uri == self._expected_uri:
+            self._expected_until = 0.0
+            return False
+        return True
 
     def set_smart_shuffle(self, enabled: bool) -> None:
         with self._lock:
@@ -586,7 +603,8 @@ class SoloistWsClient:
                         self._snapshot["positionMs"] = pos_ms
                         self._snapshot["speed"] = eff_speed
                         self._snapshot_mono = time.monotonic()
-                        snap = self._project_locked()
+                        snap_uri = str(self._snapshot.get("uri") or "")
+                        snap = None if self._is_stale_for_expected_locked(snap_uri) else self._project_locked()
                     else:
                         snap = None
                 if snap is not None:
@@ -601,7 +619,7 @@ class SoloistWsClient:
                 if status_raw == "idle":
                     self._snapshot = {"active": False, "isPlaying": False, "status": "Stopped"}
                     self._snapshot_mono = time.monotonic()
-                    snap = dict(self._snapshot)
+                    snap = None if self._is_stale_for_expected_locked("") else dict(self._snapshot)
                 elif self._snapshot and self._snapshot.get("active"):
                     self._snapshot["rawStatus"] = status_raw
                     if status_raw == "playing":
@@ -618,7 +636,11 @@ class SoloistWsClient:
                         self._snapshot["status"] = "Paused"
                         self._snapshot["speed"] = 0.0
                     # For "buffering", keep current position & wait for position_sync
-                    snap = self._project_locked() if status_raw in ("playing", "paused") else None
+                    snap_uri = str(self._snapshot.get("uri") or "")
+                    if status_raw in ("playing", "paused") and not self._is_stale_for_expected_locked(snap_uri):
+                        snap = self._project_locked()
+                    else:
+                        snap = None
                 else:
                     snap = None
             if snap is not None:
@@ -732,6 +754,7 @@ class SoloistWsClient:
                 self._is_active = is_active
                 self._snapshot = snap
                 self._snapshot_mono = time.monotonic()
+                stale_for_expected = self._is_stale_for_expected_locked(uri)
 
             if uri and uri != prev_uri and callable(self.on_track_started):
                 try:
@@ -739,7 +762,7 @@ class SoloistWsClient:
                 except Exception:
                     pass
 
-            if status_raw != "buffering":
+            if status_raw != "buffering" and not stale_for_expected:
                 self.events.publish("now_playing", snap)
 
 
@@ -2243,6 +2266,8 @@ class SpotifyDaemonState:
         self._cached_device_id = ""
         self._cached_device_engine = ""
         self._cached_device_ts = 0.0
+        self._play_lock = threading.Lock()
+        self._play_gen = 0
         self._removed_lock = threading.Lock()
         self._removed_queue_uris: dict[str, int] = {}
         self._last_auto_skip_uri = ""
@@ -3273,6 +3298,11 @@ class SpotifyDaemonState:
         uris: list[str] | None = None,
         _from_radio: bool = False,
     ) -> dict[str, Any]:
+        with self._play_lock:
+            self._play_gen += 1
+            my_gen = self._play_gen
+        if uri and uri.startswith("spotify:track:"):
+            self.soloist.ws.set_expected_track(uri, ttl=5.0)
         # Starting normal playback clears any leftover Smart Shuffle / Track Radio injected tracks
         if not _from_radio:
             self._purge_injected_queue()
@@ -3282,6 +3312,8 @@ class SpotifyDaemonState:
                 self._removed_queue_uris.pop(uri, None)
         backend = self.active_backend()
         if backend == "spicetify" and (self.playback_engine != "soloist" or not self.webapi.is_authenticated()):
+            if self._play_gen != my_gen:
+                return {"ok": True, "superseded": True}
             self.bridge.call("play", {"uri": uri or "", "contextUri": context_uri or ""})
             self.invalidate_now_playing()
             return {"ok": True, "backend": "spicetify"}
@@ -3292,6 +3324,8 @@ class SpotifyDaemonState:
             if not ws_logged_in and self.soloist.needs_login_restart():
                 self.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=8.0, network_wait_sec=5.0)
                 ws_logged_in, _ = self.soloist.ws.auth_info()
+            if self._play_gen != my_gen:
+                return {"ok": True, "superseded": True}
             if ws_logged_in and uri and not uri.endswith(":collection") and not context_uri and not uris:
                 if self.soloist.ws.send_command("play", uri=uri):
                     self.invalidate_now_playing()
@@ -3303,6 +3337,8 @@ class SpotifyDaemonState:
 
         if self.webapi.is_authenticated():
             dev_id = self.resolve_playback_device(allow_launch=True)
+            if self._play_gen != my_gen:
+                return {"ok": True, "superseded": True}
             try:
                 self.webapi.play(
                     uri=uri,
@@ -3312,9 +3348,13 @@ class SpotifyDaemonState:
                     uris=uris,
                 )
             except RuntimeError as exc:
+                if self._play_gen != my_gen:
+                    return {"ok": True, "superseded": True}
                 if "404" in str(exc) or "403" in str(exc):
                     self._clear_cached_device()
                     fresh_dev = self.resolve_playback_device(allow_launch=True, force_refresh=True)
+                    if self._play_gen != my_gen:
+                        return {"ok": True, "superseded": True}
                     if fresh_dev and fresh_dev != dev_id:
                         self.webapi.play(
                             uri=uri,

@@ -85,6 +85,9 @@ local cachedSidebarKey = ""
 local cachedSidebarNode = nil
 local cachedTracksKey = ""
 local cachedTracksRows = nil
+local cachedRowNodesByList: { [string]: { [number]: { key: string, node: any } } } = {}
+local cachedLikedUrisRev = -1
+local cachedLikedUris: { string }? = nil
 
 -- Context menu payload map (id -> track)
 local contextTracks = {}
@@ -94,21 +97,42 @@ local frameAccumMs = 0
 local coverRetryPending = false
 local coverRetryTimerMs = 0
 local coverRetryCount = 0
+local openRevealPending = false
+local openRevealTimerMs = 0
 local startupRetryAtMs = 0
 local startupRetryCount = 0
 local optimisticTrackId = ""
 local optimisticUntilMs = 0
+local playReqSeq = 0
+local listReqSeq = 0
 local lastObservedTrackId = ""
 local frameTickEnabled = false
+
+-- Client-side view caches & per-list scroll position memory
+local CACHE_TTL_MS = 5 * 60 * 1000
+local SCROLL_VIEWPORT_H = 463
+local likedCache: { [string]: any }? = nil
+local playlistCache: { [string]: { [string]: any } } = {}
+local albumCache: { [string]: { [string]: any } } = {}
+local artistCache: { [string]: { [string]: any } } = {}
+local queueFetchedAtMs = 0
+local scrollPosByList: { [string]: { offset: number, bottomIdx: number } } = {}
+local pendingRevealListKey = ""
+local revealIgnoreListKey = ""
+local revealIgnoreTargetOff = 0
+local revealIgnoreUntilMs = 0
 
 local render
 local updateTickMode
 local scheduleCoverRefresh
 local loadPlaylists
 local loadLiked
+local openLikedView
 local loadPlaylistTracks
+local openPlaylistView
 local runSearch
 local loadQueue
+local openQueueView
 local startTrackRadio
 
 local function tr(key: string, subst: { [string]: any }?): string
@@ -168,6 +192,9 @@ local function refreshRemotePlayer(force: boolean?)
   local url = force and "/api/now-playing?force=1" or "/api/now-playing"
   common.httpGetJson(url, function(data, err)
     if err == nil and type(data) == "table" then
+      if data.source == "optimistic" then
+        return
+      end
       local now = noctalia.nowMs()
       local incomingKey = extractTrackKey(data.trackId or data.uri)
       if now < optimisticUntilMs and optimisticTrackId ~= "" then
@@ -247,6 +274,8 @@ local function playTrack(
   end
   seekDraftMs = nil
   seekLockUntilMs = 0
+  playReqSeq += 1
+  local mySeq = playReqSeq
 
   -- Client-side optimistic update: highlight the clicked track and show its
   -- title, artist, duration, and cached cover immediately in 0ms while Spotify
@@ -254,7 +283,7 @@ local function playTrack(
   local nextKey = extractTrackKey((trackMeta and (trackMeta.id or trackMeta.uri)) or uri)
   if nextKey ~= "" and (string.find(uri, "spotify:track:", 1, true) ~= nil or trackMeta ~= nil) then
     optimisticTrackId = nextKey
-    optimisticUntilMs = noctalia.nowMs() + 5000
+    optimisticUntilMs = noctalia.nowMs() + 6000
   end
   if type(trackMeta) == "table" and tostring(trackMeta.name or "") ~= "" then
     local prev = type(remotePlayer) == "table" and remotePlayer or {}
@@ -320,11 +349,15 @@ local function playTrack(
     payload.uris = uris
   end
   common.httpPostJson("/api/play", payload, function(data, err)
+    if mySeq ~= playReqSeq then
+      -- Ignore stale responses from earlier rapid clicks
+      return
+    end
     if err ~= nil then
       optimisticUntilMs = 0
       noctalia.notifyError(tr("title"), err)
       refreshRemotePlayer(true)
-    elseif type(data) ~= "table" or data.backend ~= "soloist-ws" then
+    elseif type(data) ~= "table" or (data.backend ~= "soloist-ws" and data.superseded ~= true) then
       refreshRemotePlayer(true)
     end
   end)
@@ -443,6 +476,19 @@ local function toggleLikeTrack(uriOrId: string?, trackName: string?)
         trackListRev += 1
       end
     end
+    if likedCache ~= nil then
+      likedCache.tracks = trackList
+      likedCache.total = trackListTotal
+      likedCache.offset = trackListOffset
+    end
+  elseif not nextSaved and likedCache ~= nil and type(likedCache.tracks) == "table" then
+    for i = #likedCache.tracks, 1, -1 do
+      if normalizeTrackUri(likedCache.tracks[i].uri or likedCache.tracks[i].id) == u then
+        table.remove(likedCache.tracks, i)
+        likedCache.total = math.max(0, (tonumber(likedCache.total) or 1) - 1)
+        likedCache.offset = #likedCache.tracks
+      end
+    end
   end
   render()
   common.httpPostJson("/api/liked/toggle", { uri = u, saved = nextSaved }, function(_data, err)
@@ -451,7 +497,7 @@ local function toggleLikeTrack(uriOrId: string?, trackName: string?)
       likedRev += 1
       noctalia.notifyError(tr("title"), err)
       if activeView == "liked" then
-        loadLiked(false)
+        loadLiked(false, true)
       else
         render()
       end
@@ -460,7 +506,7 @@ local function toggleLikeTrack(uriOrId: string?, trackName: string?)
       if nextSaved then
         likedDirty = true
         if activeView == "liked" then
-          loadLiked(false)
+          loadLiked(false, true)
         end
       end
     end
@@ -539,7 +585,7 @@ end
 updateTickMode = function()
   local cur = common.currentPlayer(remotePlayer)
   local playing = cur ~= nil and cur.status == "Playing"
-  local wantFrame = (activeView == "lyrics" and playing) or coverRetryPending
+  local wantFrame = (activeView == "lyrics" and playing) or coverRetryPending or openRevealPending
   if wantFrame ~= frameTickEnabled then
     frameTickEnabled = wantFrame
     panel.setNeedsFrameTick(wantFrame)
@@ -758,7 +804,7 @@ local function syncStatusAndData(autoOpenSetup: boolean)
         if activeView == "liked" and #trackList == 0 and not tracksLoading then
           loadLiked(false)
         elseif activeView == "queue" and not queueLoading then
-          loadQueue()
+          loadQueue(queueCurrent ~= nil or #queueItems > 0)
         end
       end
     else
@@ -812,14 +858,269 @@ loadPlaylists = function()
   end)
 end
 
-loadLiked = function(append: boolean)
-  if activeBackend() == "none" then
-    activeView = "setup"
-    render()
+local function scheduleRevealForList(listKey: string)
+  local saved = scrollPosByList[listKey]
+  if type(saved) == "table" and (tonumber(saved.offset) or 0) >= 25 and (tonumber(saved.bottomIdx) or 1) > 1 then
+    pendingRevealListKey = listKey
+    revealIgnoreListKey = listKey
+    revealIgnoreTargetOff = tonumber(saved.offset) or 0
+    revealIgnoreUntilMs = noctalia.nowMs() + 1800
+  else
+    pendingRevealListKey = ""
+    revealIgnoreListKey = ""
+    revealIgnoreTargetOff = 0
+    revealIgnoreUntilMs = 0
+  end
+end
+
+local function recordListScroll(listKey: string, off: number, maxOff: number, itemCount: number, hasExtraRow: boolean)
+  local now = noctalia.nowMs()
+  if revealIgnoreListKey == listKey then
+    if now >= revealIgnoreUntilMs or math.abs(off - revealIgnoreTargetOff) <= 95 then
+      -- Reveal animation arrived (or settled); resume tracking genuine user scroll
+      revealIgnoreListKey = ""
+      revealIgnoreUntilMs = 0
+    else
+      -- Ignore intermediate animateScrollTo frames so saved position is never corrupted
+      return
+    end
+  end
+  if off < 25 or itemCount <= 0 then
+    scrollPosByList[listKey] = { offset = 0, bottomIdx = 1 }
     return
   end
+  local denom = math.max(1, itemCount + (hasExtraRow and 1 or 0))
+  local avgStep = (maxOff > 0) and ((maxOff + SCROLL_VIEWPORT_H) / denom) or (TRACK_ROW_HEIGHT + TRACK_ROW_GAP + 12)
+  if avgStep < 32 then
+    avgStep = TRACK_ROW_HEIGHT + TRACK_ROW_GAP + 12
+  end
+  -- Noctalia's revealKey scrolls the minimal distance from 0 to bring the target row
+  -- onto the bottom edge of the viewport, so saving the bottom-visible row restores
+  -- the exact same viewport slice without drifting or overshooting on long lists.
+  local bottomIdx = math.clamp(math.floor((off + SCROLL_VIEWPORT_H - avgStep * 0.5) / avgStep) + 1, 1, itemCount)
+  scrollPosByList[listKey] = { offset = off, bottomIdx = bottomIdx }
+end
+
+local function packScrollChildren(rows: { any }, listKey: string): ({ any }, boolean)
+  -- Noctalia caps any single UI container at 256 direct children.
+  -- When a list grows beyond 250 items, group into 10-row columns so tracks #257+
+  -- and the "Load more" button are never dropped.
+  if #rows <= 250 then
+    return rows, false
+  end
+  local chunks = {}
+  local chunkSize = 10
+  local cIdx = 0
+  for startIdx = 1, #rows, chunkSize do
+    cIdx += 1
+    local group = {}
+    local endIdx = math.min(#rows, startIdx + chunkSize - 1)
+    for j = startIdx, endIdx do
+      table.insert(group, rows[j])
+    end
+    table.insert(chunks, ui.column({
+      key = `chunk-{listKey}-{cIdx}`,
+      gap = TRACK_ROW_GAP,
+      align = "stretch",
+    }, group))
+  end
+  return chunks, true
+end
+
+local function extractNodeKey(node: any): string?
+  if type(node) ~= "table" then
+    return nil
+  end
+  if type(node.props) == "table" and type(node.props.key) == "string" and node.props.key ~= "" then
+    return node.props.key
+  end
+  if type(node.key) == "string" and node.key ~= "" then
+    return node.key
+  end
+  return nil
+end
+
+local function findNearestRowKey(rows: { any }, targetIdx: number): string?
+  local n = #rows
+  if n == 0 then
+    return nil
+  end
+  local idx = math.clamp(targetIdx, 1, n)
+  local direct = extractNodeKey(rows[idx])
+  if direct ~= nil then
+    return direct
+  end
+  for delta = 1, 4 do
+    if idx - delta >= 1 then
+      local k = extractNodeKey(rows[idx - delta])
+      if k ~= nil then
+        return k
+      end
+    end
+    if idx + delta <= n then
+      local k = extractNodeKey(rows[idx + delta])
+      if k ~= nil then
+        return k
+      end
+    end
+  end
+  return nil
+end
+
+local function currentScrollListKey(): string?
+  if activeView == "liked" then
+    return "liked"
+  elseif activeView == "playlist" then
+    if selectedPlaylist ~= nil then
+      return `pl:{tostring(selectedPlaylist.id or "")}`
+    end
+    if trackListContextUri ~= "" then
+      return `pl:{trackListContextUri}`
+    end
+  elseif activeView == "album" then
+    if type(albumViewData) == "table" and type(albumViewData.album) == "table" then
+      local alid = tostring(albumViewData.album.id or "")
+      if alid ~= "" then
+        return `alb:{alid}`
+      end
+    end
+  elseif activeView == "search" then
+    return "search"
+  elseif activeView == "artist" then
+    if type(artistViewData) == "table" and type(artistViewData.artist) == "table" then
+      local aid = tostring(artistViewData.artist.id or "")
+      if aid ~= "" then
+        return `artist:{aid}`
+      end
+    end
+  elseif activeView == "queue" then
+    return "queue"
+  elseif activeView == "radio" then
+    if type(radioViewData) == "table" and type(radioViewData.seed) == "table" then
+      local sid = tostring(radioViewData.seed.id or radioViewData.seed.uri or "")
+      if sid ~= "" then
+        return `radio:{sid}`
+      end
+    end
+  end
+  return nil
+end
+
+local function scheduleDeferredOpenReveal()
+  local k = currentScrollListKey()
+  if k == nil then
+    openRevealPending = false
+    openRevealTimerMs = 0
+    return
+  end
+  local saved = scrollPosByList[k]
+  if type(saved) == "table" and (tonumber(saved.offset) or 0) >= 25 and (tonumber(saved.bottomIdx) or 1) > 1 then
+    -- Protect saved scroll position against fresh 0x0 surface mount events, then trigger
+    -- revealKey after Noctalia has finished configuring and laying out the layer-shell panel.
+    pendingRevealListKey = ""
+    revealIgnoreListKey = k
+    revealIgnoreTargetOff = tonumber(saved.offset) or 0
+    revealIgnoreUntilMs = noctalia.nowMs() + 2200
+    openRevealPending = true
+    openRevealTimerMs = 140
+    updateTickMode()
+  else
+    openRevealPending = false
+    openRevealTimerMs = 0
+  end
+end
+
+local function restoreActiveViewScroll()
+  local k = currentScrollListKey()
+  if k ~= nil then
+    scheduleRevealForList(k)
+  end
+end
+
+-- Universal scroll container used by every scrollable view (Liked Songs, Playlists,
+-- Albums, Search, Artist, Queue, Track Radio): caches scroll position per listKey,
+-- restores it accurately with a one-shot revealKey, and auto-chunks >250 rows.
+local function buildCachedScroll(
+  listKey: string,
+  rows: { any },
+  gap: number,
+  onScrollExtra: ((number, number) -> ())?
+)
+  local scrollChildren, isChunked = packScrollChildren(rows, listKey)
+  local revealTarget: string? = nil
+  if pendingRevealListKey == listKey and #rows > 0 then
+    pendingRevealListKey = ""
+    local savedPos = scrollPosByList[listKey]
+    if type(savedPos) == "table" and (tonumber(savedPos.offset) or 0) >= 25 then
+      local targetIdx = math.clamp(tonumber(savedPos.bottomIdx) or 1, 1, #rows)
+      if isChunked then
+        local chunkIdx = math.floor((targetIdx - 1) / 10) + 1
+        revealTarget = `chunk-{listKey}-{chunkIdx}`
+      else
+        revealTarget = findNearestRowKey(rows, targetIdx)
+      end
+    end
+  end
+  local scrollProps: { [string]: any } = {
+    key = `cached-scroll-{listKey}`,
+    flexGrow = 1,
+    gap = gap,
+    align = "stretch",
+    onScroll = function(offsetStr: string, maxOffsetStr: string)
+      local off = tonumber(offsetStr) or 0
+      local maxOff = tonumber(maxOffsetStr) or 0
+      recordListScroll(listKey, off, maxOff, #rows, false)
+      if onScrollExtra ~= nil then
+        onScrollExtra(off, maxOff)
+      end
+    end,
+  }
+  if revealTarget ~= nil then
+    scrollProps.revealKey = revealTarget
+  end
+  return ui.scroll(scrollProps, scrollChildren)
+end
+
+local function mergeFirstPage(existing: { any }, incoming: { any }): { any }
+  if #existing <= #incoming then
+    return incoming
+  end
+  -- Keep appended pages intact while updating page 1 cleanly
+  local merged = {}
+  local seen: { [string]: boolean } = {}
+  for _, t in ipairs(incoming) do
+    local k = normalizeTrackUri(t.uri or t.id)
+    if k ~= "" then
+      seen[k] = true
+    end
+    table.insert(merged, t)
+  end
+  for i = #incoming + 1, #existing do
+    local t = existing[i]
+    local k = normalizeTrackUri(t.uri or t.id)
+    if k == "" or not seen[k] then
+      if k ~= "" then
+        seen[k] = true
+      end
+      table.insert(merged, t)
+    end
+  end
+  return merged
+end
+
+loadLiked = function(append: boolean, silent: boolean?)
+  if activeBackend() == "none" then
+    if not silent then
+      activeView = "setup"
+      render()
+    end
+    return
+  end
+  local isSilent = silent == true and not append
+  listReqSeq += 1
+  local myListSeq = listReqSeq
   local offset = append and trackListOffset or 0
-  if not append then
+  if not append and not isSilent then
     likedDirty = false
     trackList = {}
     trackListTitle = tr("nav.liked")
@@ -829,24 +1130,31 @@ loadLiked = function(append: boolean)
     trackListHasMore = false
     trackListRev += 1
   end
-  tracksLoading = true
-  contentError = ""
-  render()
+  if not isSilent then
+    tracksLoading = true
+    contentError = ""
+    render()
+  end
   common.httpGetJson(`/api/liked?limit=50&offset={offset}`, function(data, err)
-    tracksLoading = false
+    if not isSilent then
+      tracksLoading = false
+    end
     if err ~= nil or type(data) ~= "table" then
-      if not append and #trackList == 0 and isTransientNetError(err) and startupRetryCount < 12 then
-        scheduleStartupRetry()
-        contentError = ""
-      else
-        contentError = tostring(err or "Failed to load liked tracks")
+      if not isSilent then
+        if not append and #trackList == 0 and isTransientNetError(err) and startupRetryCount < 12 then
+          scheduleStartupRetry()
+          contentError = ""
+        else
+          contentError = tostring(err or "Failed to load liked tracks")
+        end
+        trackListRev += 1
+        render()
       end
-      trackListRev += 1
-      render()
       return
     end
     startupRetryCount = 0
     startupRetryAtMs = 0
+    likedDirty = false
     local incoming = type(data.tracks) == "table" and data.tracks or {}
     for _, t in ipairs(incoming) do
       local u = normalizeTrackUri(t.uri or t.id)
@@ -855,35 +1163,95 @@ loadLiked = function(append: boolean)
       end
     end
     likedRev += 1
+
+    local prevTracks = (likedCache ~= nil and type(likedCache.tracks) == "table") and likedCache.tracks or trackList
+    local nextTracks
     if append then
-      for _, t in ipairs(incoming) do
-        table.insert(trackList, t)
+      nextTracks = {}
+      for _, t in ipairs(trackList) do
+        table.insert(nextTracks, t)
       end
+      for _, t in ipairs(incoming) do
+        table.insert(nextTracks, t)
+      end
+    elseif isSilent and #prevTracks > 0 then
+      nextTracks = mergeFirstPage(prevTracks, incoming)
     else
-      trackList = incoming
+      nextTracks = incoming
     end
-    if type(data.contextUri) == "string" and data.contextUri ~= "" then
-      trackListContextUri = data.contextUri
+
+    local nextCtx = (type(data.contextUri) == "string" and data.contextUri ~= "") and data.contextUri
+      or (likedCache ~= nil and tostring(likedCache.contextUri or ""))
+      or trackListContextUri
+    local nextTotal = tonumber(data.total) or #nextTracks
+    local nextHasMore = (append or not isSilent or #nextTracks <= #incoming) and (data.hasMore == true)
+      or (#nextTracks < nextTotal)
+
+    likedCache = {
+      tracks = nextTracks,
+      total = nextTotal,
+      offset = #nextTracks,
+      hasMore = nextHasMore,
+      contextUri = nextCtx,
+      fetchedAtMs = noctalia.nowMs(),
+    }
+
+    if activeView == "liked" and (isSilent or myListSeq == listReqSeq) then
+      trackList = nextTracks
+      trackListTitle = tr("nav.liked")
+      trackListContextUri = nextCtx
+      trackListCover = ""
+      trackListTotal = nextTotal
+      trackListOffset = #nextTracks
+      trackListHasMore = nextHasMore
+      trackListRev += 1
+      if hasUncachedCovers(incoming) then
+        scheduleCoverRefresh()
+      end
+      render()
     end
-    trackListTotal = tonumber(data.total) or #trackList
-    trackListOffset = #trackList
-    trackListHasMore = data.hasMore == true
-    trackListRev += 1
-    if hasUncachedCovers(incoming) then
-      scheduleCoverRefresh()
-    end
-    render()
   end)
 end
 
-loadPlaylistTracks = function(pl: { [string]: any }, append: boolean)
-  if activeBackend() == "none" then
-    activeView = "setup"
+openLikedView = function(forceRefresh: boolean?)
+  activeView = "liked"
+  contentError = ""
+  updateTickMode()
+  if not forceRefresh and likedCache ~= nil and type(likedCache.tracks) == "table" and #likedCache.tracks > 0 then
+    trackList = likedCache.tracks
+    trackListTitle = tr("nav.liked")
+    trackListContextUri = tostring(likedCache.contextUri or "")
+    trackListCover = ""
+    trackListTotal = tonumber(likedCache.total) or #trackList
+    trackListOffset = #trackList
+    trackListHasMore = likedCache.hasMore == true
+    tracksLoading = false
+    trackListRev += 1
+    scheduleRevealForList("liked")
     render()
+    local age = noctalia.nowMs() - (tonumber(likedCache.fetchedAtMs) or 0)
+    if likedDirty or age > CACHE_TTL_MS then
+      loadLiked(false, true)
+    end
     return
   end
+  loadLiked(false, false)
+end
+
+loadPlaylistTracks = function(pl: { [string]: any }, append: boolean, silent: boolean?)
+  if activeBackend() == "none" then
+    if not silent then
+      activeView = "setup"
+      render()
+    end
+    return
+  end
+  local pidRaw = tostring(pl.id or "")
+  local isSilent = silent == true and not append
+  listReqSeq += 1
+  local myListSeq = listReqSeq
   local offset = append and trackListOffset or 0
-  if not append then
+  if not append and not isSilent then
     selectedPlaylist = pl
     trackList = {}
     trackListTitle = tostring(pl.name or "")
@@ -893,50 +1261,122 @@ loadPlaylistTracks = function(pl: { [string]: any }, append: boolean)
     trackListHasMore = false
     trackListRev += 1
   end
-  tracksLoading = true
-  contentError = ""
-  render()
-  local pid = noctalia.string.urlEncode(tostring(pl.id or ""))
+  if not isSilent then
+    tracksLoading = true
+    contentError = ""
+    render()
+  end
+  local pid = noctalia.string.urlEncode(pidRaw)
   common.httpGetJson(`/api/playlist?id={pid}&limit=50&offset={offset}`, function(data, err)
-    tracksLoading = false
+    if not isSilent then
+      tracksLoading = false
+    end
     if err ~= nil or type(data) ~= "table" then
-      local errStr = tostring(err or "Failed to load playlist")
-      if errStr:find("403", 1, true) ~= nil then
-        contentError = tr("tracks.foreign_playlist_403")
-      else
-        contentError = errStr
+      if not isSilent then
+        local errStr = tostring(err or "Failed to load playlist")
+        if errStr:find("403", 1, true) ~= nil then
+          contentError = tr("tracks.foreign_playlist_403")
+        else
+          contentError = errStr
+        end
+        trackListRev += 1
+        render()
       end
-      trackListRev += 1
-      render()
       return
     end
     local incoming = type(data.tracks) == "table" and data.tracks or {}
+    local existingEntry = pidRaw ~= "" and playlistCache[pidRaw] or nil
+    local prevTracks = (existingEntry ~= nil and type(existingEntry.tracks) == "table") and existingEntry.tracks or trackList
+    local nextTracks
     if append then
-      for _, t in ipairs(incoming) do
-        table.insert(trackList, t)
+      nextTracks = {}
+      for _, t in ipairs(trackList) do
+        table.insert(nextTracks, t)
       end
+      for _, t in ipairs(incoming) do
+        table.insert(nextTracks, t)
+      end
+    elseif isSilent and #prevTracks > 0 then
+      nextTracks = mergeFirstPage(prevTracks, incoming)
     else
-      trackList = incoming
+      nextTracks = incoming
     end
-    if type(data.contextUri) == "string" and data.contextUri ~= "" then
-      trackListContextUri = data.contextUri
+
+    local nextCtx = (type(data.contextUri) == "string" and data.contextUri ~= "") and data.contextUri
+      or tostring(pl.uri or "")
+    local nextTotal = tonumber(data.total) or #nextTracks
+    local nextHasMore = (append or not isSilent or #nextTracks <= #incoming) and (data.hasMore == true)
+      or (#nextTracks < nextTotal)
+    local nextCover = tostring(pl.coverPath or "")
+    local nextTitle = tostring(pl.name or "")
+
+    if pidRaw ~= "" then
+      playlistCache[pidRaw] = {
+        tracks = nextTracks,
+        total = nextTotal,
+        offset = #nextTracks,
+        hasMore = nextHasMore,
+        contextUri = nextCtx,
+        cover = nextCover,
+        title = nextTitle,
+        fetchedAtMs = noctalia.nowMs(),
+      }
     end
-    trackListTotal = tonumber(data.total) or #trackList
-    trackListOffset = #trackList
-    trackListHasMore = data.hasMore == true
-    trackListRev += 1
-    checkLikedTracks(incoming)
-    if hasUncachedCovers(incoming) then
-      scheduleCoverRefresh()
+
+    local stillSelected = activeView == "playlist"
+      and selectedPlaylist ~= nil
+      and tostring(selectedPlaylist.id or "") == pidRaw
+    if stillSelected and (isSilent or myListSeq == listReqSeq) then
+      trackList = nextTracks
+      trackListTitle = nextTitle
+      trackListContextUri = nextCtx
+      trackListCover = nextCover
+      trackListTotal = nextTotal
+      trackListOffset = #nextTracks
+      trackListHasMore = nextHasMore
+      trackListRev += 1
+      checkLikedTracks(incoming)
+      if hasUncachedCovers(incoming) then
+        scheduleCoverRefresh()
+      end
+      render()
     end
-    render()
   end)
+end
+
+openPlaylistView = function(pl: { [string]: any }, forceRefresh: boolean?)
+  local pidRaw = tostring(pl.id or "")
+  activeView = "playlist"
+  selectedPlaylist = pl
+  contentError = ""
+  updateTickMode()
+  local cached = pidRaw ~= "" and playlistCache[pidRaw] or nil
+  if not forceRefresh and cached ~= nil and type(cached.tracks) == "table" and #cached.tracks > 0 then
+    trackList = cached.tracks
+    trackListTitle = tostring(pl.name or cached.title or "")
+    trackListContextUri = tostring(cached.contextUri or pl.uri or "")
+    trackListCover = coverExists(pl.coverPath) and tostring(pl.coverPath) or tostring(cached.cover or "")
+    trackListTotal = tonumber(cached.total) or #trackList
+    trackListOffset = #trackList
+    trackListHasMore = cached.hasMore == true
+    tracksLoading = false
+    trackListRev += 1
+    scheduleRevealForList(`pl:{pidRaw}`)
+    render()
+    local age = noctalia.nowMs() - (tonumber(cached.fetchedAtMs) or 0)
+    if age > CACHE_TTL_MS then
+      loadPlaylistTracks(pl, false, true)
+    end
+    return
+  end
+  loadPlaylistTracks(pl, false, false)
 end
 
 runSearch = function(query: string)
   local q = noctalia.string.trim(query)
   searchQuery = q
   activeView = "search"
+  scrollPosByList["search"] = nil
   if q == "" then
     searchResults = {}
     searchLoading = false
@@ -971,57 +1411,92 @@ runSearch = function(query: string)
   end)
 end
 
-local function openArtist(artist: { [string]: any })
+local function openArtist(artist: { [string]: any }, forceRefresh: boolean?)
   local aid = tostring(artist.id or "")
   if aid == "" then
     return
   end
   activeView = "artist"
-  artistViewData = { artist = artist, tracks = {}, albums = {} }
-  artistLoading = true
   contentError = ""
   updateTickMode()
-  render()
+
+  local cached = artistCache[aid]
+  if not forceRefresh and cached ~= nil and type(cached.data) == "table" then
+    artistViewData = cached.data
+    artistLoading = false
+    scheduleRevealForList(`artist:{aid}`)
+    render()
+    local age = noctalia.nowMs() - (tonumber(cached.fetchedAtMs) or 0)
+    if age <= CACHE_TTL_MS then
+      return
+    end
+  else
+    artistViewData = { artist = artist, tracks = {}, albums = {} }
+    artistLoading = true
+    render()
+  end
+
   local qs = `id={noctalia.string.urlEncode(aid)}&name={noctalia.string.urlEncode(tostring(artist.name or ""))}`
   common.httpGetJson(`/api/artist?{qs}`, function(data, err)
     artistLoading = false
     if err ~= nil or type(data) ~= "table" then
-      contentError = tostring(err or "Failed to load artist")
-      render()
+      if cached == nil then
+        contentError = tostring(err or "Failed to load artist")
+        render()
+      end
       return
     end
     if type(data.artist) == "table" and not coverExists(data.artist.coverPath) and coverExists(artist.coverPath) then
       data.artist.coverPath = artist.coverPath
     end
-    artistViewData = data
-    checkLikedTracks(data.tracks or {})
-    local needCovers = (type(data.artist) == "table" and type(data.artist.coverUrl) == "string" and data.artist.coverUrl ~= "" and not coverExists(data.artist.coverPath))
-      or hasUncachedCovers(data.tracks or {})
-      or hasUncachedCovers(data.albums or {})
-    if needCovers then
-      scheduleCoverRefresh()
+    artistCache[aid] = { data = data, fetchedAtMs = noctalia.nowMs() }
+    if activeView == "artist" and type(artistViewData) == "table" and type(artistViewData.artist) == "table" and tostring(artistViewData.artist.id or "") == aid then
+      artistViewData = data
+      checkLikedTracks(data.tracks or {})
+      local needCovers = (type(data.artist) == "table" and type(data.artist.coverUrl) == "string" and data.artist.coverUrl ~= "" and not coverExists(data.artist.coverPath))
+        or hasUncachedCovers(data.tracks or {})
+        or hasUncachedCovers(data.albums or {})
+      if needCovers then
+        scheduleCoverRefresh()
+      end
+      render()
     end
-    render()
   end)
 end
 
-local function openAlbum(album: { [string]: any }, returnView: string)
+local function openAlbum(album: { [string]: any }, returnView: string, forceRefresh: boolean?)
   local alid = tostring(album.id or "")
   if alid == "" then
     return
   end
   albumReturnView = returnView
   activeView = "album"
-  albumViewData = { album = album, tracks = {} }
-  albumLoading = true
   contentError = ""
   updateTickMode()
-  render()
+
+  local cached = albumCache[alid]
+  if not forceRefresh and cached ~= nil and type(cached.data) == "table" then
+    albumViewData = cached.data
+    albumLoading = false
+    scheduleRevealForList(`alb:{alid}`)
+    render()
+    local age = noctalia.nowMs() - (tonumber(cached.fetchedAtMs) or 0)
+    if age <= CACHE_TTL_MS then
+      return
+    end
+  else
+    albumViewData = { album = album, tracks = {} }
+    albumLoading = true
+    render()
+  end
+
   common.httpGetJson(`/api/album?id={noctalia.string.urlEncode(alid)}`, function(data, err)
     albumLoading = false
     if err ~= nil or type(data) ~= "table" then
-      contentError = tostring(err or "Failed to load album")
-      render()
+      if cached == nil then
+        contentError = tostring(err or "Failed to load album")
+        render()
+      end
       return
     end
     if type(data.album) == "table" and not coverExists(data.album.coverPath) and coverExists(album.coverPath) then
@@ -1036,14 +1511,17 @@ local function openAlbum(album: { [string]: any }, returnView: string)
         end
       end
     end
-    albumViewData = data
-    checkLikedTracks(data.tracks or {})
-    local needCovers = (type(data.album) == "table" and type(data.album.coverUrl) == "string" and data.album.coverUrl ~= "" and not coverExists(data.album.coverPath))
-      or hasUncachedCovers(data.tracks or {})
-    if needCovers then
-      scheduleCoverRefresh()
+    albumCache[alid] = { data = data, fetchedAtMs = noctalia.nowMs() }
+    if activeView == "album" and type(albumViewData) == "table" and type(albumViewData.album) == "table" and tostring(albumViewData.album.id or "") == alid then
+      albumViewData = data
+      checkLikedTracks(data.tracks or {})
+      local needCovers = (type(data.album) == "table" and type(data.album.coverUrl) == "string" and data.album.coverUrl ~= "" and not coverExists(data.album.coverPath))
+        or hasUncachedCovers(data.tracks or {})
+      if needCovers then
+        scheduleCoverRefresh()
+      end
+      render()
     end
-    render()
   end)
 end
 
@@ -1088,24 +1566,32 @@ startTrackRadio = function(track: { [string]: any })
   end)
 end
 
-loadQueue = function()
+loadQueue = function(silent: boolean?)
   if activeBackend() == "none" then
-    activeView = "setup"
-    render()
+    if not silent then
+      activeView = "setup"
+      render()
+    end
     return
   end
-  queueLoading = true
-  contentError = ""
-  render()
+  local isSilent = silent == true and (queueCurrent ~= nil or #queueItems > 0)
+  if not isSilent then
+    queueLoading = true
+    contentError = ""
+    render()
+  end
   common.httpGetJson("/api/queue", function(data, err)
     queueLoading = false
     if err ~= nil or type(data) ~= "table" then
-      contentError = tostring(err or "Queue unavailable")
-      render()
+      if not isSilent then
+        contentError = tostring(err or "Queue unavailable")
+        render()
+      end
       return
     end
     queueCurrent = type(data.current) == "table" and data.current or nil
     queueItems = type(data.queue) == "table" and data.queue or {}
+    queueFetchedAtMs = noctalia.nowMs()
     if queueCurrent ~= nil then
       checkLikedTracks({ queueCurrent })
     end
@@ -1115,6 +1601,21 @@ loadQueue = function()
     end
     render()
   end)
+end
+
+openQueueView = function(forceRefresh: boolean?)
+  activeView = "queue"
+  contentError = ""
+  updateTickMode()
+  local hasCached = queueCurrent ~= nil or #queueItems > 0
+  if not forceRefresh and hasCached then
+    scheduleRevealForList("queue")
+    render()
+    -- Refresh queue silently in background without wiping the list or resetting scroll
+    loadQueue(true)
+    return
+  end
+  loadQueue(false)
 end
 
 -- ── UI Components ────────────────────────────────────────────────────────────
@@ -1152,13 +1653,19 @@ local function navItem(id: string, label: string, glyphName: string)
     align = "center",
     fill = active and "primary/0.18" or "surface_container",
     onClick = function()
+      if id == "liked" then
+        openLikedView(false)
+        return
+      elseif id == "queue" then
+        openQueueView(false)
+        return
+      end
       activeView = id
       contentError = ""
       updateTickMode()
-      if id == "liked" then
-        loadLiked(false)
-      elseif id == "queue" then
-        loadQueue()
+      if id == "search" then
+        scheduleRevealForList("search")
+        render()
       elseif id == "setup" then
         syncStatusAndData(false)
       else
@@ -1224,8 +1731,7 @@ local function buildSidebar()
           if isAlbum then
             openAlbum(pl, activeView == "album" and albumReturnView or activeView)
           else
-            activeView = "playlist"
-            loadPlaylistTracks(pl, false)
+            openPlaylistView(pl, false)
           end
         end,
       }, {
@@ -1416,6 +1922,22 @@ local function buildTrackListView(playingTrackId: string)
     }),
   }
 
+  table.insert(headerChildren, ui.button({
+    key = `trk-refresh-{activeView}`,
+    glyph = "refresh",
+    glyphSize = 15,
+    variant = "ghost",
+    controlSize = "sm",
+    tooltip = tr("common.refresh"),
+    onClick = function()
+      if activeView == "liked" then
+        openLikedView(true)
+      elseif selectedPlaylist ~= nil then
+        openPlaylistView(selectedPlaylist, true)
+      end
+    end,
+  }))
+
   if trackListContextUri ~= "" or #trackList > 0 then
     table.insert(headerChildren, ui.button({
       key = "play-collection",
@@ -1451,7 +1973,9 @@ local function buildTrackListView(playingTrackId: string)
 
   local totalLoaded = #trackList
   local retryingLoad = startupRetryAtMs > 0 and totalLoaded == 0 and contentError == ""
-  local rowsCacheKey = `{activeView}|{trackListRev}|{likedRev}|{playingTrackId}|{if tracksLoading then "1" else "0"}|{if retryingLoad then "1" else "0"}|{if trackListHasMore then "1" else "0"}|{contentError}`
+  local listKey = activeView == "liked" and "liked"
+    or (selectedPlaylist ~= nil and `pl:{tostring(selectedPlaylist.id or "")}` or `pl:{trackListContextUri}`)
+  local rowsCacheKey = `{listKey}|{trackListRev}|{likedRev}|{playingTrackId}|{if tracksLoading then "1" else "0"}|{if retryingLoad then "1" else "0"}|{if trackListHasMore then "1" else "0"}|{contentError}|{cornerRadiusScale}`
 
   local rows
   if rowsCacheKey == cachedTracksKey and cachedTracksRows ~= nil then
@@ -1466,19 +1990,49 @@ local function buildTrackListView(playingTrackId: string)
       table.insert(rows, ui.label({ text = tr("tracks.empty"), color = "on_surface_variant", fontSize = 13 }))
     else
       local ctxUri = trackListContextUri ~= "" and trackListContextUri or nil
-      local listUris = nil
+      local listUris: { string }? = nil
       if activeView == "liked" then
-        listUris = {}
-        local cap = math.min(totalLoaded, 100)
-        for j = 1, cap do
-          local u = tostring(trackList[j].uri or "")
-          if u ~= "" then
-            table.insert(listUris, u)
+        if cachedLikedUrisRev ~= trackListRev or cachedLikedUris == nil then
+          local uList = {}
+          local cap = math.min(totalLoaded, 100)
+          for j = 1, cap do
+            local u = tostring(trackList[j].uri or "")
+            if u ~= "" then
+              table.insert(uList, u)
+            end
           end
+          cachedLikedUris = uList
+          cachedLikedUrisRev = trackListRev
+        end
+        listUris = cachedLikedUris
+      end
+      -- Per-list, per-row memoization: switching tracks or tabs even with 200-500 tracks
+      -- only rebuilds the 1-2 rows whose active/liked/cover state changed (< 1ms).
+      local rowPool = cachedRowNodesByList[listKey]
+      if rowPool == nil then
+        rowPool = {}
+        cachedRowNodesByList[listKey] = rowPool
+      end
+      local activeKey = extractTrackKey(playingTrackId)
+      for i = 1, totalLoaded do
+        local t = trackList[i]
+        local u = tostring(t.uri or "")
+        local tid = tostring(t.id or "")
+        local rkId = extractTrackKey(tid ~= "" and tid or u)
+        local isP = activeKey ~= "" and (rkId == activeKey or (u ~= "" and u:find(activeKey, 1, true) ~= nil))
+        local isL = isTrackLiked(u ~= "" and u or tid)
+        local rKey = `{u}|{if isP then "1" else "0"}|{if isL then "1" else "0"}|{tostring(t.coverPath or "")}|{cornerRadiusScale}`
+        local cached = rowPool[i]
+        if cached ~= nil and cached.key == rKey then
+          table.insert(rows, cached.node)
+        else
+          local node = buildTrackRow(t, i, ctxUri, playingTrackId, listUris)
+          rowPool[i] = { key = rKey, node = node }
+          table.insert(rows, node)
         end
       end
-      for i = 1, totalLoaded do
-        table.insert(rows, buildTrackRow(trackList[i], i, ctxUri, playingTrackId, listUris))
+      for extra = totalLoaded + 1, #rowPool do
+        rowPool[extra] = nil
       end
       if trackListHasMore then
         table.insert(rows, ui.row({ key = "load-more-row", justify = "center", paddingV = 8 }, {
@@ -1503,27 +2057,18 @@ local function buildTrackListView(playingTrackId: string)
     cachedTracksRows = rows
   end
 
-  local scrollKey = `trk-scroll-{activeView}-{trackListContextUri}-{openRev}`
   return ui.column({ flexGrow = 1, gap = 10, align = "stretch" }, {
     ui.row({ gap = 12, align = "center" }, headerChildren),
     ui.separator({ color = "outline_variant", spacing = 2 }),
-    ui.scroll({
-      key = scrollKey,
-      flexGrow = 1,
-      gap = TRACK_ROW_GAP,
-      align = "stretch",
-      onScroll = function(offsetStr: string, maxOffsetStr: string)
-        local off = tonumber(offsetStr) or 0
-        local maxOff = tonumber(maxOffsetStr) or 0
-        if maxOff > 0 and (maxOff - off) <= 260 and trackListHasMore and not tracksLoading then
-          if activeView == "liked" then
-            loadLiked(true)
-          elseif selectedPlaylist ~= nil then
-            loadPlaylistTracks(selectedPlaylist, true)
-          end
+    buildCachedScroll(listKey, rows, TRACK_ROW_GAP, function(off: number, maxOff: number)
+      if maxOff > 0 and (maxOff - off) <= 260 and trackListHasMore and not tracksLoading then
+        if activeView == "liked" then
+          loadLiked(true)
+        elseif selectedPlaylist ~= nil then
+          loadPlaylistTracks(selectedPlaylist, true)
         end
-      end,
-    }, rows),
+      end
+    end),
   })
 end
 
@@ -1711,7 +2256,7 @@ local function buildSearchView(playingTrackId: string)
       color = "on_surface",
       maxLines = 1,
     }),
-    ui.scroll({ key = `search-scroll-{openRev}`, flexGrow = 1, gap = 5, align = "stretch" }, rows),
+    buildCachedScroll("search", rows, 5, nil),
   })
 end
 
@@ -1730,6 +2275,7 @@ local function buildArtistView(playingTrackId: string)
       tooltip = tr("common.back"),
       onClick = function()
         activeView = "search"
+        restoreActiveViewScroll()
         render()
       end,
     }),
@@ -1792,7 +2338,7 @@ local function buildArtistView(playingTrackId: string)
   return ui.column({ flexGrow = 1, gap = 10, align = "stretch" }, {
     header,
     ui.separator({ color = "outline_variant", spacing = 2 }),
-    ui.scroll({ key = `artist-scroll-{tostring(artist.id or "")}`, flexGrow = 1, gap = 4, align = "stretch" }, rows),
+    buildCachedScroll(`artist:{tostring(artist.id or "")}`, rows, 4, nil),
   })
 end
 
@@ -1821,6 +2367,7 @@ local function buildAlbumView(playingTrackId: string)
       tooltip = tr("common.back"),
       onClick = function()
         activeView = albumReturnView
+        restoreActiveViewScroll()
         render()
       end,
     }),
@@ -1871,10 +2418,11 @@ local function buildAlbumView(playingTrackId: string)
     end
   end
 
+  local alid = tostring(album.id or "")
   return ui.column({ flexGrow = 1, gap = 10, align = "stretch" }, {
     header,
     ui.separator({ color = "outline_variant", spacing = 2 }),
-    ui.scroll({ key = `album-scroll-{tostring(album.id or "")}`, flexGrow = 1, gap = TRACK_ROW_GAP, align = "stretch" }, rows),
+    buildCachedScroll(`alb:{alid}`, rows, TRACK_ROW_GAP, nil),
   })
 end
 
@@ -1897,6 +2445,7 @@ local function buildRadioView(playingTrackId: string)
       tooltip = tr("common.back"),
       onClick = function()
         activeView = radioReturnView
+        restoreActiveViewScroll()
         render()
       end,
     }),
@@ -1944,7 +2493,7 @@ local function buildRadioView(playingTrackId: string)
   return ui.column({ flexGrow = 1, gap = 10, align = "stretch" }, {
     header,
     ui.separator({ color = "outline_variant", spacing = 2 }),
-    ui.scroll({ key = `radio-scroll-{tostring(seed.id or seed.uri or "")}`, flexGrow = 1, gap = TRACK_ROW_GAP, align = "stretch" }, rows),
+    buildCachedScroll(`radio:{tostring(seed.id or seed.uri or "")}`, rows, TRACK_ROW_GAP, nil),
   })
 end
 
@@ -2072,11 +2621,11 @@ local function buildQueueView(playingTrackId: string)
         variant = "ghost",
         controlSize = "sm",
         onClick = function()
-          loadQueue()
+          loadQueue(false)
         end,
       }),
     }),
-    ui.scroll({ key = `queue-scroll-{openRev}`, flexGrow = 1, gap = TRACK_ROW_GAP, align = "stretch" }, rows),
+    buildCachedScroll("queue", rows, TRACK_ROW_GAP, nil),
   })
 end
 
@@ -2430,6 +2979,16 @@ local function buildSetupView()
       noctalia.openSettings()
     end,
   }))
+  table.insert(solButtons, ui.button({
+    key = "btn-restart-plugin",
+    text = tr("setup.restart_plugin"),
+    glyph = "reload",
+    variant = "outline",
+    controlSize = "sm",
+    onClick = function()
+      common.restartPluginAndDaemon()
+    end,
+  }))
 
   local primaryConnected = solRunning and webAuth
   local primaryCardChildren = {
@@ -2777,9 +3336,13 @@ local function buildNowPlayingBar(cur: any)
           controlSize = "sm",
           tooltip = tr("nav.lyrics"),
           onClick = function()
-            activeView = activeView == "lyrics" and "liked" or "lyrics"
-            updateTickMode()
-            render()
+            if activeView == "lyrics" then
+              openLikedView(false)
+            else
+              activeView = "lyrics"
+              updateTickMode()
+              render()
+            end
           end,
         }),
         ui.button({
@@ -2791,11 +3354,9 @@ local function buildNowPlayingBar(cur: any)
           tooltip = tr("nav.queue"),
           onClick = function()
             if activeView == "queue" then
-              activeView = "liked"
-              render()
+              openLikedView(false)
             else
-              activeView = "queue"
-              loadQueue()
+              openQueueView(false)
             end
           end,
         }),
@@ -2893,6 +3454,16 @@ render = function()
       end,
     }),
     ui.button({
+      key = "hdr-restart",
+      glyph = "reload",
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = tr("setup.restart_plugin"),
+      onClick = function()
+        common.restartPluginAndDaemon()
+      end,
+    }),
+    ui.button({
       key = "hdr-settings",
       glyph = "settings",
       variant = "ghost",
@@ -2961,6 +3532,10 @@ end)
 
 noctalia.state.watch("remote_player", function(value)
   if type(value) == "table" then
+    -- Never let our own optimistic state write clear optimisticUntilMs or overwrite state
+    if value.source == "optimistic" then
+      return
+    end
     local now = noctalia.nowMs()
     local incomingKey = extractTrackKey(value.trackId or value.uri)
     if now < optimisticUntilMs and optimisticTrackId ~= "" then
@@ -3039,12 +3614,11 @@ end
 function onOpen(context: string?)
   cornerRadiusScale = noctalia.getSetting("shell.corner_radius_scale") or 1.0
   showCloseButton = noctalia.getSetting("shell.show_close_buttons") ~= false
-  -- Reset scroll to top and trim accumulated infinite-scroll pages back to 50
-  -- tracks so re-opening the panel is always instant and lightweight.
-  openRev += 1
-  if #trackList > 50 then
+  -- Keep scroll position and loaded library pages intact across panel open/close
+  -- (only cap extreme memory growth above 500 loaded tracks).
+  if #trackList > 500 then
     local trimmed = {}
-    for i = 1, 50 do
+    for i = 1, 500 do
       trimmed[i] = trackList[i]
     end
     trackList = trimmed
@@ -3074,6 +3648,15 @@ function onOpen(context: string?)
     applyRemoteControls(cachedRemote)
   end
 
+  local savedScroll = noctalia.state.get("ui_scroll_pos")
+  if type(savedScroll) == "table" then
+    for k, v in pairs(savedScroll) do
+      if scrollPosByList[k] == nil and type(v) == "table" then
+        scrollPosByList[k] = v
+      end
+    end
+  end
+
   local ctx = noctalia.string.trim(context or "")
   if ctx == "lyrics" or ctx == "queue" or ctx == "search" or ctx == "liked" or ctx == "setup" then
     activeView = ctx
@@ -3082,11 +3665,16 @@ function onOpen(context: string?)
   panel.setWantsSecondTicks(true)
   startupRetryAtMs = 0
   startupRetryCount = 0
-  updateTickMode()
   syncStatusAndData(ctx == "")
   if activeView == "liked" and likedDirty and activeBackend() ~= "none" then
-    loadLiked(false)
+    loadLiked(false, #trackList > 0)
+  elseif activeView == "queue" and activeBackend() ~= "none" then
+    loadQueue(queueCurrent ~= nil or #queueItems > 0)
   end
+  -- Panel close destroys Noctalia's layer-shell ScrollView surface; wait until
+  -- the new surface finishes its first layout pass before firing revealKey.
+  scheduleDeferredOpenReveal()
+  updateTickMode()
   refreshRemotePlayer(false)
   local openCur = common.currentPlayer(remotePlayer)
   if openCur ~= nil and tostring(openCur.trackId or "") ~= "" then
@@ -3109,6 +3697,8 @@ function onKey(chord: string, pressed: boolean)
     skipPrevious()
   elseif norm == common.keyNextTrack() then
     skipNext()
+  elseif norm == common.keyRestartPlugin() then
+    common.restartPluginAndDaemon()
   end
 end
 
@@ -3128,12 +3718,20 @@ function onClose()
   startupRetryAtMs = 0
   startupRetryCount = 0
   coverRetryCount = 0
+  openRevealPending = false
+  openRevealTimerMs = 0
+  pendingRevealListKey = ""
   optimisticTrackId = ""
   optimisticUntilMs = 0
+  noctalia.state.set("ui_scroll_pos", scrollPosByList)
 end
 
 function update()
   updateTickMode()
+  if revealIgnoreListKey ~= "" and revealIgnoreUntilMs > 0 and noctalia.nowMs() >= revealIgnoreUntilMs then
+    revealIgnoreListKey = ""
+    revealIgnoreUntilMs = 0
+  end
   if startupRetryAtMs > 0 and noctalia.nowMs() >= startupRetryAtMs then
     startupRetryAtMs = 0
     if not daemonUp then
@@ -3155,7 +3753,7 @@ function update()
       checkLikedUris({ tid })
     end
     if activeView == "queue" and activeBackend() ~= "none" then
-      loadQueue()
+      loadQueue(true)
     end
     render()
     return
@@ -3166,6 +3764,16 @@ function update()
 end
 
 function onFrameTick(deltaMs: number)
+  if openRevealPending then
+    openRevealTimerMs -= deltaMs
+    if openRevealTimerMs <= 0 then
+      openRevealPending = false
+      restoreActiveViewScroll()
+      updateTickMode()
+      render()
+    end
+  end
+
   if coverRetryPending then
     coverRetryTimerMs -= deltaMs
     if coverRetryTimerMs <= 0 then

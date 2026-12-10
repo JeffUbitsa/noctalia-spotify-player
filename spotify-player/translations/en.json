@@ -55,6 +55,10 @@
       "label": "Next track key",
       "description": "Panel hotkey for Next track (e.g. e, right, l). Ignored while typing in Search."
     },
+    "key_restart_plugin": {
+      "label": "Full restart hotkey",
+      "description": "Panel hotkey to fully restart the plugin and its background daemon (e.g. ctrl+r, f5)."
+    },
     "show_controls": {
       "label": "Inline bar controls",
       "description": "Show play/pause and next buttons directly inside the bar widget."
@@ -177,6 +181,8 @@
     "sign_in": "Sign in with Spotify",
     "sign_out": "Sign out",
     "open_settings": "Plugin Settings",
+    "restart_plugin": "Restart Plugin & Daemon",
+    "restarting": "Restarting Spotify Player and daemon...",
     "auth_opened": "Opened Spotify authorization in your browser."
   },
   "menu": {

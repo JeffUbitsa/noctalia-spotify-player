@@ -115,14 +115,11 @@ local SYMBOL_TO_KEYSYM: { [string]: string } = {
   ["="] = "equal",
 }
 
-function M.normalizeKeyChord(raw: string?): string
-  if type(raw) ~= "string" then
-    return ""
-  end
-  if raw == " " then
+local function normalizeSingleKey(rawKey: string): string
+  if rawKey == " " then
     return "space"
   end
-  local s = string.lower(noctalia.string.trim(raw))
+  local s = string.lower(noctalia.string.trim(rawKey))
   if s == "" then
     return ""
   end
@@ -133,6 +130,46 @@ function M.normalizeKeyChord(raw: string?): string
     return RU_TO_LATIN_KEY[s]
   end
   return s
+end
+
+function M.normalizeKeyChord(raw: string?): string
+  if type(raw) ~= "string" then
+    return ""
+  end
+  if raw == " " then
+    return "space"
+  end
+  local trimmed = noctalia.string.trim(raw)
+  if trimmed == "" then
+    return ""
+  end
+  if string.find(trimmed, "+", 1, true) == nil then
+    return normalizeSingleKey(trimmed)
+  end
+  local mods: { string } = {}
+  local mainKey = ""
+  for part in string.gmatch(trimmed, "[^+]+") do
+    local p = string.lower(noctalia.string.trim(part))
+    if p == "ctrl" or p == "control" then
+      table.insert(mods, "ctrl")
+    elseif p == "shift" then
+      table.insert(mods, "shift")
+    elseif p == "alt" or p == "mod1" then
+      table.insert(mods, "alt")
+    elseif p == "super" or p == "meta" or p == "mod4" then
+      table.insert(mods, "super")
+    elseif p ~= "" then
+      mainKey = normalizeSingleKey(p)
+    end
+  end
+  if mainKey == "" then
+    return ""
+  end
+  table.sort(mods)
+  if #mods == 0 then
+    return mainKey
+  end
+  return table.concat(mods, "+") .. "+" .. mainKey
 end
 
 function M.keyPlayPause(): string
@@ -148,6 +185,21 @@ end
 function M.keyNextTrack(): string
   local k = M.normalizeKeyChord(noctalia.getConfig("key_next_track"))
   return k ~= "" and k or "e"
+end
+
+function M.keyRestartPlugin(): string
+  local k = M.normalizeKeyChord(noctalia.getConfig("key_restart_plugin"))
+  return k ~= "" and k or "ctrl+r"
+end
+
+function M.restartPluginAndDaemon()
+  noctalia.notify(noctalia.tr("title"), noctalia.tr("setup.restarting"))
+  M.httpPostJson("/api/shutdown", {})
+  local cmd = "sleep 0.25; noctalia msg plugins disable "
+    .. M.PLUGIN_ID
+    .. '; sleep 0.5; pkill -f "[s]potify_daemon.py" 2>/dev/null || true; sleep 0.35; noctalia msg plugins enable '
+    .. M.PLUGIN_ID
+  noctalia.runAsync({ "sh", "-c", cmd })
 end
 
 -- Unified Spotify player snapshot: prefers live native MPRIS when official

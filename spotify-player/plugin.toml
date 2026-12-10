@@ -7,7 +7,7 @@
 
 id = "jeffubitsa/spotify-player"
 name = "Spotify Player"
-version = "1.0.2"
+version = "1.0.3"
 plugin_api = 51
 author = "JeffUbitsa"
 license = "MIT"
@@ -111,6 +111,13 @@ label_key = "settings.key_next_track.label"
 description_key = "settings.key_next_track.description"
 default = "e"
 
+[[setting]]
+key = "key_restart_plugin"
+type = "string"
+label_key = "settings.key_restart_plugin.label"
+description_key = "settings.key_restart_plugin.description"
+default = "ctrl+r"
+
 [[service]]
 id = "service"
 entry = "service.luau"
@@ -126,6 +133,7 @@ keyboard_focus = "exclusive"
 dismiss_on_outside_click = true
 capture_keys = [
   "space",
+  "f5", "ctrl+r", "ctrl+shift+r", "ctrl+Cyrillic_ka", "ctrl+shift+Cyrillic_ka",
   "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
   "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
   "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",

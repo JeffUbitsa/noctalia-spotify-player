@@ -94,7 +94,7 @@ git -C ~/.local/share/noctalia-spotify-player pull
 
 ```sh
 mkdir -p ~/.local/share/noctalia-spotify-player
-tar -xzf spotify-player-v1.0.2.tar.gz -C ~/.local/share/noctalia-spotify-player
+tar -xzf spotify-player-v1.0.3.tar.gz -C ~/.local/share/noctalia-spotify-player
 noctalia msg plugins source add spotify-player path ~/.local/share/noctalia-spotify-player
 noctalia msg plugins enable jeffubitsa/spotify-player
 ```
@@ -215,6 +215,7 @@ Open the Noctalia launcher and type:
 | `key_play_pause` | `string` | `space` | Panel hotkey for play/pause (ignored while typing in the search field). |
 | `key_prev_track` | `string` | `q` | Panel hotkey for previous track (supports Latin and Cyrillic QWERTY layouts). |
 | `key_next_track` | `string` | `e` | Panel hotkey for next track (supports Latin and Cyrillic QWERTY layouts). |
+| `key_restart_plugin` | `string` | `ctrl+r` | Panel hotkey to fully restart the plugin and its background daemon (supports modifiers and Cyrillic layouts). |
 | `show_controls` | `bool` (widget) | `true` | Show inline play/pause and next buttons in the `bar` widget. |
 | `max_title_length` | `int` (widget) | `32` | Maximum characters shown for the track title in the `bar` widget (`12`–`64`). |
 
@@ -230,6 +231,7 @@ noctalia msg plugin jeffubitsa/spotify-player:service all toggle
 noctalia msg plugin jeffubitsa/spotify-player:service all play-pause
 noctalia msg plugin jeffubitsa/spotify-player:service all next
 noctalia msg plugin jeffubitsa/spotify-player:service all previous
+noctalia msg plugin jeffubitsa/spotify-player:service all restart
 ```
 
 ---
