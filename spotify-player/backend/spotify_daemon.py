@@ -765,7 +765,7 @@ class SoloistManager:
         self.ws_port = ws_port
         self.ws_addr = f"127.0.0.1:{ws_port}"
         self.device_name = device_name.strip() or "Noctalia"
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._proc: subprocess.Popen[str] | None = None
         self._last_line = ""
         self._login_failed = False
@@ -945,8 +945,9 @@ class SoloistManager:
         if not self.has_api_key():
             raise RuntimeError("Spotify Soloist API Key is not set in plugin settings.")
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return self.info()
+            already_running = self._proc is not None and self._proc.poll() is None
+        if already_running:
+            return self.info()
 
         cmd = [
             bin_path,
@@ -1680,9 +1681,12 @@ class SpotifyWebApiClient:
     def get_playlists(self) -> list[dict[str, Any]]:
         playlists: list[dict[str, Any]] = []
         offset = 0
-        for _ in range(3):
+        # Paginate all user playlists (safety cap: 40 pages = 2,000 playlists)
+        for _ in range(40):
             data = self.request("GET", "/me/playlists", {"limit": 50, "offset": offset})
             items = data.get("items") or []
+            if not items:
+                break
             for pl in items:
                 if not isinstance(pl, dict):
                     continue
@@ -1692,6 +1696,7 @@ class SpotifyWebApiClient:
                 total = tracks_meta.get("total", 0) if isinstance(tracks_meta, dict) else 0
                 owner = pl.get("owner") if isinstance(pl.get("owner"), dict) else {}
                 playlists.append({
+                    "kind": "playlist",
                     "id": pl.get("id", ""),
                     "uri": pl.get("uri", ""),
                     "name": pl.get("name") or "Untitled",
@@ -1701,8 +1706,32 @@ class SpotifyWebApiClient:
                 })
             if not data.get("next") or len(items) < 50:
                 break
-            offset += 50
+            offset += len(items)
         return playlists
+
+    def get_saved_albums(self) -> list[dict[str, Any]]:
+        albums: list[dict[str, Any]] = []
+        offset = 0
+        # Paginate all saved albums in the user's library
+        for _ in range(40):
+            data = self.request("GET", "/me/albums", {"limit": 50, "offset": offset})
+            items = data.get("items") or []
+            if not items:
+                break
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                norm = self._norm_album(entry.get("album"))
+                if not norm:
+                    continue
+                norm["kind"] = "album"
+                norm["owner"] = norm.get("artists", "")
+                norm["total"] = int(norm.get("totalTracks") or 0)
+                albums.append(norm)
+            if not data.get("next") or len(items) < 50:
+                break
+            offset += len(items)
+        return albums
 
     def get_playlist_tracks(self, playlist_id: str, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         data = None
@@ -1889,35 +1918,56 @@ class SpotifyWebApiClient:
         return {"tracks": tracks, "artists": [], "albums": []}
 
     def get_artist_details(self, artist_id: str, artist_name: str = "") -> dict[str, Any]:
-        raw_artist = self.request("GET", f"/artists/{urllib.parse.quote(artist_id)}")
-        artist = self._norm_artist(raw_artist) or {"id": artist_id, "uri": f"spotify:artist:{artist_id}", "name": artist_name, "coverUrl": ""}
-        name = artist.get("name") or artist_name
+        quoted_id = urllib.parse.quote(artist_id)
 
-        # Fetch albums & singles/releases
-        albums_data = self.request(
-            "GET",
-            f"/artists/{urllib.parse.quote(artist_id)}/albums",
-            {"include_groups": "album,single", "limit": 10},
-        )
-        raw_albums = albums_data.get("items") or []
-        albums = [al for al in (self._norm_album(x) for x in raw_albums) if al]
-        albums.sort(key=lambda a: a.get("releaseDate") or "", reverse=True)
+        def fetch_artist() -> dict[str, Any]:
+            raw_artist = self.request("GET", f"/artists/{quoted_id}")
+            return self._norm_artist(raw_artist) or {
+                "id": artist_id,
+                "uri": f"spotify:artist:{artist_id}",
+                "name": artist_name,
+                "coverUrl": "",
+            }
 
-        # Fetch popular tracks via search (2026 Dev Mode blocks /artists/{id}/top-tracks with 403)
-        tracks: list[dict[str, Any]] = []
-        if name:
+        def fetch_albums() -> list[dict[str, Any]]:
+            albums_data = self.request(
+                "GET",
+                f"/artists/{quoted_id}/albums",
+                {"include_groups": "album,single", "limit": 10},
+            )
+            raw_albums = albums_data.get("items") or []
+            albums = [al for al in (self._norm_album(x) for x in raw_albums) if al]
+            albums.sort(key=lambda a: a.get("releaseDate") or "", reverse=True)
+            return albums
+
+        def fetch_tracks(name_query: str) -> list[dict[str, Any]]:
+            if not name_query:
+                return []
             try:
                 sr = self.request(
                     "GET",
                     "/search",
-                    {"q": f'artist:"{name}"', "type": "track", "limit": 10},
+                    {"q": f'artist:"{name_query}"', "type": "track", "limit": 10},
                 )
-                for raw_t in (sr.get("tracks") or {}).get("items") or []:
-                    norm = self._norm_track(raw_t)
-                    if norm:
-                        tracks.append(norm)
+                return [
+                    norm
+                    for raw_t in (sr.get("tracks") or {}).get("items") or []
+                    if (norm := self._norm_track(raw_t))
+                ]
             except Exception:
-                pass
+                return []
+
+        # Run artist metadata, releases, and popular track search in parallel
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            fut_artist = pool.submit(fetch_artist)
+            fut_albums = pool.submit(fetch_albums)
+            fut_tracks = pool.submit(fetch_tracks, artist_name) if artist_name else None
+            artist = fut_artist.result()
+            albums = fut_albums.result()
+            if fut_tracks is not None:
+                tracks = fut_tracks.result()
+            else:
+                tracks = fetch_tracks(str(artist.get("name") or ""))
         return {"artist": artist, "tracks": tracks, "albums": albums}
 
     def get_album_details(self, album_id: str) -> dict[str, Any]:
@@ -2189,6 +2239,10 @@ class SpotifyDaemonState:
         self._np_lock = threading.Lock()
         self._np_snapshot: dict[str, Any] = {}
         self._np_fetched_at = 0.0
+        self._device_cache_lock = threading.Lock()
+        self._cached_device_id = ""
+        self._cached_device_engine = ""
+        self._cached_device_ts = 0.0
         self._removed_lock = threading.Lock()
         self._removed_queue_uris: dict[str, int] = {}
         self._last_auto_skip_uri = ""
@@ -2439,6 +2493,8 @@ class SpotifyDaemonState:
         if ok:
             with self._activate_lock:
                 self._last_activate_ok_ts = time.monotonic()
+            if dev_id:
+                self._remember_device(dev_id, self.playback_engine)
             return {"ok": True, "deviceId": dev_id, "method": "headless"}
 
         if not allow_spotify_fallback:
@@ -2539,11 +2595,37 @@ class SpotifyDaemonState:
 
         threading.Thread(target=worker, daemon=True, name="soloist-auto-activate").start()
 
-    def resolve_playback_device(self, allow_launch: bool = True) -> str | None:
+    def _remember_device(self, dev_id: str, engine: str) -> None:
+        if not dev_id:
+            return
+        with self._device_cache_lock:
+            self._cached_device_id = dev_id
+            self._cached_device_engine = engine
+            self._cached_device_ts = time.monotonic()
+
+    def _clear_cached_device(self) -> None:
+        with self._device_cache_lock:
+            self._cached_device_id = ""
+            self._cached_device_engine = ""
+            self._cached_device_ts = 0.0
+
+    def resolve_playback_device(self, allow_launch: bool = True, force_refresh: bool = False) -> str | None:
         if not self.webapi.is_authenticated():
             return None
 
         engine = self.playback_engine
+        # Fast path: avoid an extra GET /me/player/devices round-trip on every track click
+        # when Soloist WebSocket confirms the device is already logged in and active.
+        if not force_refresh and engine in ("soloist", "auto") and self.soloist.ws.is_connected():
+            ws_logged_in, ws_active = self.soloist.ws.auth_info()
+            if ws_logged_in and ws_active:
+                with self._device_cache_lock:
+                    cid = self._cached_device_id
+                    ceng = self._cached_device_engine
+                    age = time.monotonic() - self._cached_device_ts
+                if cid and ceng == engine and age < 90.0:
+                    return cid
+
         devices = self.webapi.list_devices()
         match = self._find_matching_device(devices, engine)
         if match and match.get("id"):
@@ -2555,6 +2637,7 @@ class SpotifyDaemonState:
                     self.webapi.transfer_playback(dev_id, play=False)
                 except Exception:
                     pass
+            self._remember_device(dev_id, engine)
             return dev_id
 
         if not allow_launch:
@@ -2572,7 +2655,9 @@ class SpotifyDaemonState:
                 self.soloist.start()
             res = self.ensure_soloist_active(allow_spotify_fallback=True, headless_wait_sec=8.0)
             if res.get("deviceId"):
-                return str(res["deviceId"])
+                dev_id = str(res["deviceId"])
+                self._remember_device(dev_id, engine)
+                return dev_id
             raise RuntimeError(
                 f"Soloist device '{self.soloist.device_name}' is not paired yet. "
                 f"Open Spotify on your phone or desktop once and select '{self.soloist.device_name}' in Spotify Connect."
@@ -2669,15 +2754,43 @@ class SpotifyDaemonState:
 
     def get_playlists(self) -> dict[str, Any]:
         backend = self.active_backend()
+        playlist_count = 0
+        album_count = 0
         if backend == "spicetify":
             res = self.bridge.call("playlists")
             items = res.get("playlists") if isinstance(res, dict) else (res or [])
+            playlist_count = len(items)
         elif backend == "webapi":
-            items = self.webapi.get_playlists()
+            # Fetch all user playlists and saved albums in parallel so the library
+            # sidebar matches Spotify Desktop's full Your Library list.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_pl = pool.submit(self.webapi.get_playlists)
+                fut_alb = pool.submit(self.webapi.get_saved_albums)
+                pl_items = fut_pl.result()
+                try:
+                    alb_items = fut_alb.result()
+                except Exception:
+                    alb_items = []
+            playlist_count = len(pl_items)
+            album_count = len(alb_items)
+            items = []
+            seen: set[str] = set()
+            for entry in [*pl_items, *alb_items]:
+                key = str(entry.get("uri") or entry.get("id") or "")
+                if key and key in seen:
+                    continue
+                if key:
+                    seen.add(key)
+                items.append(entry)
         else:
             raise RuntimeError("No Spotify backend connected. Connect Spicetify bridge or sign in via Web API.")
         self.enrich_covers(items, wait_first=0)
-        return {"backend": backend, "playlists": items}
+        return {
+            "backend": backend,
+            "playlists": items,
+            "playlistCount": playlist_count,
+            "albumCount": album_count,
+        }
 
     def get_playlist_tracks(self, playlist_id: str, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         backend = self.active_backend()
@@ -2864,8 +2977,8 @@ class SpotifyDaemonState:
         else:
             raise RuntimeError("No Spotify backend connected.")
         self.enrich_covers(tracks, wait_first=wait_covers)
-        self.enrich_covers(artists, wait_first=2 if rich else 0)
-        self.enrich_covers(albums, wait_first=2 if rich else 0)
+        self.enrich_covers(artists, wait_first=0)
+        self.enrich_covers(albums, wait_first=0)
         return {"backend": backend, "tracks": tracks, "artists": artists, "albums": albums}
 
     def get_artist(self, artist_id: str, artist_name: str = "") -> dict[str, Any]:
@@ -2874,9 +2987,9 @@ class SpotifyDaemonState:
         res = self.webapi.get_artist_details(artist_id, artist_name)
         art = res.get("artist")
         if isinstance(art, dict):
-            art["coverPath"] = self.covers.resolve(art.get("coverUrl"), wait=True)
-        self.enrich_covers(res.get("tracks") or [])
-        self.enrich_covers(res.get("albums") or [])
+            art["coverPath"] = self.covers.resolve(art.get("coverUrl"), wait=False)
+        self.enrich_covers(res.get("tracks") or [], wait_first=0)
+        self.enrich_covers(res.get("albums") or [], wait_first=0)
         return res
 
     def get_album(self, album_id: str) -> dict[str, Any]:
@@ -2885,8 +2998,8 @@ class SpotifyDaemonState:
         res = self.webapi.get_album_details(album_id)
         alb = res.get("album")
         if isinstance(alb, dict):
-            alb["coverPath"] = self.covers.resolve(alb.get("coverUrl"), wait=True)
-        self.enrich_covers(res.get("tracks") or [])
+            alb["coverPath"] = self.covers.resolve(alb.get("coverUrl"), wait=False)
+        self.enrich_covers(res.get("tracks") or [], wait_first=0)
         return res
 
     def _enqueue_radio_tracks_async(self, uris: list[str]) -> None:
@@ -3190,13 +3303,31 @@ class SpotifyDaemonState:
 
         if self.webapi.is_authenticated():
             dev_id = self.resolve_playback_device(allow_launch=True)
-            self.webapi.play(
-                uri=uri,
-                context_uri=context_uri,
-                device_id=dev_id,
-                album_uri=album_uri,
-                uris=uris,
-            )
+            try:
+                self.webapi.play(
+                    uri=uri,
+                    context_uri=context_uri,
+                    device_id=dev_id,
+                    album_uri=album_uri,
+                    uris=uris,
+                )
+            except RuntimeError as exc:
+                if "404" in str(exc) or "403" in str(exc):
+                    self._clear_cached_device()
+                    fresh_dev = self.resolve_playback_device(allow_launch=True, force_refresh=True)
+                    if fresh_dev and fresh_dev != dev_id:
+                        self.webapi.play(
+                            uri=uri,
+                            context_uri=context_uri,
+                            device_id=fresh_dev,
+                            album_uri=album_uri,
+                            uris=uris,
+                        )
+                        dev_id = fresh_dev
+                    else:
+                        raise
+                else:
+                    raise
             self.invalidate_now_playing()
             return {"ok": True, "backend": "webapi", "deviceId": dev_id}
         target = uri or context_uri

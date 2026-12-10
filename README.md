@@ -94,7 +94,7 @@ git -C ~/.local/share/noctalia-spotify-player pull
 
 ```sh
 mkdir -p ~/.local/share/noctalia-spotify-player
-tar -xzf spotify-player-v1.0.1.tar.gz -C ~/.local/share/noctalia-spotify-player
+tar -xzf spotify-player-v1.0.2.tar.gz -C ~/.local/share/noctalia-spotify-player
 noctalia msg plugins source add spotify-player path ~/.local/share/noctalia-spotify-player
 noctalia msg plugins enable jeffubitsa/spotify-player
 ```

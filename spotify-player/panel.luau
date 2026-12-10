@@ -93,12 +93,17 @@ local contextTracks = {}
 local frameAccumMs = 0
 local coverRetryPending = false
 local coverRetryTimerMs = 0
+local coverRetryCount = 0
 local startupRetryAtMs = 0
 local startupRetryCount = 0
+local optimisticTrackId = ""
+local optimisticUntilMs = 0
 local lastObservedTrackId = ""
 local frameTickEnabled = false
 
 local render
+local updateTickMode
+local scheduleCoverRefresh
 local loadPlaylists
 local loadLiked
 local loadPlaylistTracks
@@ -141,11 +146,39 @@ local function applyRemoteControls(data: any)
   end
 end
 
+local function extractTrackKey(raw: any): string
+  local s = tostring(raw or "")
+  if s == "" then
+    return ""
+  end
+  local id = string.match(s, "spotify:track:([%w]+)")
+  if id ~= nil and id ~= "" then
+    return id
+  end
+  if string.find(s, ":", 1, true) ~= nil then
+    local tail = string.match(s, ":([^:]+)$")
+    if tail ~= nil and tail ~= "" then
+      return tail
+    end
+  end
+  return s
+end
+
 local function refreshRemotePlayer(force: boolean?)
   local url = force and "/api/now-playing?force=1" or "/api/now-playing"
   common.httpGetJson(url, function(data, err)
     if err == nil and type(data) == "table" then
-      data.fetchedAtMs = noctalia.nowMs()
+      local now = noctalia.nowMs()
+      local incomingKey = extractTrackKey(data.trackId or data.uri)
+      if now < optimisticUntilMs and optimisticTrackId ~= "" then
+        if incomingKey ~= "" and incomingKey ~= optimisticTrackId then
+          return
+        end
+        if incomingKey == optimisticTrackId then
+          optimisticUntilMs = 0
+        end
+      end
+      data.fetchedAtMs = now
       remotePlayer = data
       applyRemoteControls(data)
       render()
@@ -202,12 +235,80 @@ local function seekToPosition(targetMs: number, mprisTrackId: string, curTrackId
   render()
 end
 
-local function playTrack(uri: string, contextUri: string?, albumUri: string?, uris: { string }?)
+local function playTrack(
+  uri: string,
+  contextUri: string?,
+  albumUri: string?,
+  uris: { string }?,
+  trackMeta: { [string]: any }?
+)
   if uri == "" then
     return
   end
   seekDraftMs = nil
   seekLockUntilMs = 0
+
+  -- Client-side optimistic update: highlight the clicked track and show its
+  -- title, artist, duration, and cached cover immediately in 0ms while Spotify
+  -- buffers/switches over the network (cover loads asynchronously if uncached).
+  local nextKey = extractTrackKey((trackMeta and (trackMeta.id or trackMeta.uri)) or uri)
+  if nextKey ~= "" and (string.find(uri, "spotify:track:", 1, true) ~= nil or trackMeta ~= nil) then
+    optimisticTrackId = nextKey
+    optimisticUntilMs = noctalia.nowMs() + 5000
+  end
+  if type(trackMeta) == "table" and tostring(trackMeta.name or "") ~= "" then
+    local prev = type(remotePlayer) == "table" and remotePlayer or {}
+    local metaCoverUrl = tostring(trackMeta.coverUrl or "")
+    local metaCoverPath = tostring(trackMeta.coverPath or "")
+    if metaCoverPath == "" and type(albumViewData) == "table" and type(albumViewData.album) == "table" then
+      local albUrl = tostring(albumViewData.album.coverUrl or "")
+      local albPath = tostring(albumViewData.album.coverPath or "")
+      if albPath ~= "" and (metaCoverUrl == "" or metaCoverUrl == albUrl) then
+        metaCoverPath = albPath
+        if metaCoverUrl == "" then
+          metaCoverUrl = albUrl
+        end
+      end
+    end
+    remotePlayer = {
+      active = true,
+      isPlaying = true,
+      status = "Playing",
+      trackId = nextKey,
+      uri = uri,
+      title = tostring(trackMeta.name or ""),
+      artists = tostring(trackMeta.artists or ""),
+      album = tostring(trackMeta.album or ""),
+      durationMs = tonumber(trackMeta.durationMs) or 0,
+      basePositionMs = 0,
+      positionMs = 0,
+      fetchedAtMs = noctalia.nowMs(),
+      coverUrl = metaCoverUrl,
+      coverPath = metaCoverPath,
+      volume = tonumber(prev.volume) or (volumePct / 100.0),
+      shuffle = prev.shuffle == true or shuffleMode ~= "off",
+      shuffleMode = shuffleMode,
+      loop = loopMode,
+      deviceName = tostring(prev.deviceName or "Noctalia"),
+      source = "optimistic",
+    }
+    if metaCoverPath ~= "" then
+      nowCoverUrl = metaCoverUrl
+      nowCoverPath = metaCoverPath
+    elseif metaCoverUrl ~= "" then
+      nowCoverUrl = metaCoverUrl
+      nowCoverPath = ""
+    end
+    noctalia.state.set("remote_player", remotePlayer)
+    render()
+    if metaCoverUrl ~= "" and metaCoverPath == "" then
+      coverRetryCount = 0
+      scheduleCoverRefresh(280)
+    end
+  elseif nextKey ~= "" then
+    render()
+  end
+
   local payload: { [string]: any } = { uri = uri }
   if type(contextUri) == "string" and contextUri ~= "" then
     payload.contextUri = contextUri
@@ -220,7 +321,9 @@ local function playTrack(uri: string, contextUri: string?, albumUri: string?, ur
   end
   common.httpPostJson("/api/play", payload, function(data, err)
     if err ~= nil then
+      optimisticUntilMs = 0
       noctalia.notifyError(tr("title"), err)
+      refreshRemotePlayer(true)
     elseif type(data) ~= "table" or data.backend ~= "soloist-ws" then
       refreshRemotePlayer(true)
     end
@@ -433,7 +536,7 @@ local function coverExists(path: string?): boolean
   return false
 end
 
-local function updateTickMode()
+updateTickMode = function()
   local cur = common.currentPlayer(remotePlayer)
   local playing = cur ~= nil and cur.status == "Playing"
   local wantFrame = (activeView == "lyrics" and playing) or coverRetryPending
@@ -470,6 +573,17 @@ local function applyResolvedCovers(items: { any }, paths: { [string]: string }):
   return updated
 end
 
+local function collectSingleUncachedUrl(item: any, out: { string }, seen: { [string]: boolean })
+  if type(item) ~= "table" then
+    return
+  end
+  local url = item.coverUrl
+  if type(url) == "string" and url ~= "" and not coverExists(item.coverPath) and not seen[url] then
+    seen[url] = true
+    table.insert(out, url)
+  end
+end
+
 local function refreshUncachedCoversInPlace()
   local urls = {}
   local seen = {}
@@ -480,16 +594,23 @@ local function refreshUncachedCoversInPlace()
   collectUncachedUrls(searchAlbums, urls, seen)
   collectUncachedUrls(queueItems, urls, seen)
   if type(artistViewData) == "table" then
+    collectSingleUncachedUrl(artistViewData.artist, urls, seen)
     collectUncachedUrls(artistViewData.tracks or {}, urls, seen)
     collectUncachedUrls(artistViewData.albums or {}, urls, seen)
   end
   if type(albumViewData) == "table" then
+    collectSingleUncachedUrl(albumViewData.album, urls, seen)
     collectUncachedUrls(albumViewData.tracks or {}, urls, seen)
   end
   if type(radioViewData) == "table" then
+    collectSingleUncachedUrl(radioViewData.seed, urls, seen)
     collectUncachedUrls(radioViewData.tracks or {}, urls, seen)
   end
+  if type(remotePlayer) == "table" then
+    collectSingleUncachedUrl(remotePlayer, urls, seen)
+  end
   if #urls == 0 then
+    coverRetryCount = 0
     return
   end
   common.httpPostJson("/api/covers/resolve", { urls = urls }, function(data, err)
@@ -521,6 +642,14 @@ local function refreshUncachedCoversInPlace()
       changed = true
     end
     if type(artistViewData) == "table" then
+      if type(artistViewData.artist) == "table" then
+        local u = artistViewData.artist.coverUrl
+        if type(u) == "string" and type(paths[u]) == "string" and paths[u] ~= "" and artistViewData.artist.coverPath ~= paths[u] then
+          artistViewData.artist.coverPath = paths[u]
+          verifiedCovers[paths[u]] = true
+          changed = true
+        end
+      end
       if applyResolvedCovers(artistViewData.tracks or {}, paths) then
         changed = true
       end
@@ -529,12 +658,39 @@ local function refreshUncachedCoversInPlace()
       end
     end
     if type(albumViewData) == "table" then
+      if type(albumViewData.album) == "table" then
+        local u = albumViewData.album.coverUrl
+        if type(u) == "string" and type(paths[u]) == "string" and paths[u] ~= "" and albumViewData.album.coverPath ~= paths[u] then
+          albumViewData.album.coverPath = paths[u]
+          verifiedCovers[paths[u]] = true
+          changed = true
+        end
+      end
       if applyResolvedCovers(albumViewData.tracks or {}, paths) then
         changed = true
       end
     end
     if type(radioViewData) == "table" then
+      if type(radioViewData.seed) == "table" then
+        local u = radioViewData.seed.coverUrl
+        if type(u) == "string" and type(paths[u]) == "string" and paths[u] ~= "" and radioViewData.seed.coverPath ~= paths[u] then
+          radioViewData.seed.coverPath = paths[u]
+          verifiedCovers[paths[u]] = true
+          changed = true
+        end
+      end
       if applyResolvedCovers(radioViewData.tracks or {}, paths) then
+        changed = true
+      end
+    end
+    if type(remotePlayer) == "table" and type(remotePlayer.coverUrl) == "string" then
+      local p = paths[remotePlayer.coverUrl]
+      if type(p) == "string" and p ~= "" and remotePlayer.coverPath ~= p then
+        remotePlayer.coverPath = p
+        nowCoverUrl = remotePlayer.coverUrl
+        nowCoverPath = p
+        verifiedCovers[p] = true
+        noctalia.state.set("remote_player", remotePlayer)
         changed = true
       end
     end
@@ -546,12 +702,31 @@ local function refreshUncachedCoversInPlace()
     if changed then
       render()
     end
+
+    -- If some covers are still downloading in the background, keep polling briefly
+    local remaining = 0
+    for _, u in ipairs(urls) do
+      local p = paths[u]
+      if type(p) ~= "string" or p == "" then
+        remaining += 1
+      end
+    end
+    if remaining > 0 and coverRetryCount < 6 then
+      coverRetryCount += 1
+      local nextDelay = coverRetryCount == 1 and 450 or (coverRetryCount == 2 and 750 or 1200)
+      scheduleCoverRefresh(nextDelay)
+    elseif remaining == 0 then
+      coverRetryCount = 0
+    end
   end)
 end
 
-local function scheduleCoverRefresh()
+scheduleCoverRefresh = function(delayMs: number?)
+  if delayMs == nil then
+    coverRetryCount = 0
+  end
   coverRetryPending = true
-  coverRetryTimerMs = 1000
+  coverRetryTimerMs = delayMs or 320
   updateTickMode()
 end
 
@@ -778,7 +953,7 @@ runSearch = function(query: string)
   contentError = ""
   render()
   local lim = common.searchLimit()
-  common.httpGetJson(`/api/search?q={noctalia.string.urlEncode(q)}&limit={lim}&wait_covers=4&rich=1`, function(data, err)
+  common.httpGetJson(`/api/search?q={noctalia.string.urlEncode(q)}&limit={lim}&wait_covers=0&rich=1`, function(data, err)
     searchLoading = false
     if err ~= nil or type(data) ~= "table" then
       contentError = tostring(err or "Search failed")
@@ -815,9 +990,15 @@ local function openArtist(artist: { [string]: any })
       render()
       return
     end
+    if type(data.artist) == "table" and not coverExists(data.artist.coverPath) and coverExists(artist.coverPath) then
+      data.artist.coverPath = artist.coverPath
+    end
     artistViewData = data
     checkLikedTracks(data.tracks or {})
-    if hasUncachedCovers(data.tracks or {}) or hasUncachedCovers(data.albums or {}) then
+    local needCovers = (type(data.artist) == "table" and type(data.artist.coverUrl) == "string" and data.artist.coverUrl ~= "" and not coverExists(data.artist.coverPath))
+      or hasUncachedCovers(data.tracks or {})
+      or hasUncachedCovers(data.albums or {})
+    if needCovers then
       scheduleCoverRefresh()
     end
     render()
@@ -843,9 +1024,23 @@ local function openAlbum(album: { [string]: any }, returnView: string)
       render()
       return
     end
+    if type(data.album) == "table" and not coverExists(data.album.coverPath) and coverExists(album.coverPath) then
+      data.album.coverPath = album.coverPath
+    end
+    -- Inherit already-cached album cover onto album tracks so track thumbnails render immediately
+    local readyAlbumCover = type(data.album) == "table" and coverExists(data.album.coverPath) and tostring(data.album.coverPath) or ""
+    if readyAlbumCover ~= "" and type(data.tracks) == "table" then
+      for _, t in ipairs(data.tracks) do
+        if type(t) == "table" and not coverExists(t.coverPath) then
+          t.coverPath = readyAlbumCover
+        end
+      end
+    end
     albumViewData = data
     checkLikedTracks(data.tracks or {})
-    if hasUncachedCovers(data.tracks or {}) then
+    local needCovers = (type(data.album) == "table" and type(data.album.coverUrl) == "string" and data.album.coverUrl ~= "" and not coverExists(data.album.coverPath))
+      or hasUncachedCovers(data.tracks or {})
+    if needCovers then
       scheduleCoverRefresh()
     end
     render()
@@ -989,8 +1184,11 @@ end
 
 local function buildSidebar()
   local selId = selectedPlaylist ~= nil and tostring(selectedPlaylist.id or "") or ""
+  local selAlbumId = (type(albumViewData) == "table" and type(albumViewData.album) == "table")
+      and tostring(albumViewData.album.id or "")
+    or ""
   local retryingPl = startupRetryAtMs > 0 and #playlists == 0
-  local key = `{activeView}|{selId}|{playlistsRev}|{if playlistsLoading then "1" else "0"}|{if retryingPl then "1" else "0"}|{activeBackend()}|{cornerRadiusScale}`
+  local key = `{activeView}|{selId}|{selAlbumId}|{playlistsRev}|{if playlistsLoading then "1" else "0"}|{if retryingPl then "1" else "0"}|{activeBackend()}|{cornerRadiusScale}`
   if key == cachedSidebarKey and cachedSidebarNode ~= nil then
     return cachedSidebarNode
   end
@@ -1011,9 +1209,11 @@ local function buildSidebar()
   else
     for _, pl in ipairs(playlists) do
       local pid = tostring(pl.id or "")
-      local isSelected = activeView == "playlist" and selId == pid
+      local isAlbum = pl.kind == "album"
+      local isSelected = (not isAlbum and activeView == "playlist" and selId == pid)
+        or (isAlbum and activeView == "album" and selAlbumId == pid)
       table.insert(playlistNodes, ui.row({
-        key = `pl-{pid}-{if isSelected then "s" else "n"}`,
+        key = `pl-{isAlbum and "a" or "p"}-{pid}-{if isSelected then "s" else "n"}`,
         gap = 8,
         paddingH = 8,
         paddingV = 6,
@@ -1021,11 +1221,15 @@ local function buildSidebar()
         align = "center",
         fill = isSelected and "primary/0.18" or "surface_container",
         onClick = function()
-          activeView = "playlist"
-          loadPlaylistTracks(pl, false)
+          if isAlbum then
+            openAlbum(pl, activeView == "album" and albumReturnView or activeView)
+          else
+            activeView = "playlist"
+            loadPlaylistTracks(pl, false)
+          end
         end,
       }, {
-        coverThumb(pl.coverPath, 24, "playlist", 5),
+        coverThumb(pl.coverPath, 24, isAlbum and "disc" or "playlist", 5),
         ui.label({
           text = tostring(pl.name or ""),
           fontSize = 12,
@@ -1082,49 +1286,61 @@ end
 local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: string?, playingTrackId: string, listUris: { string }?)
   local uri = tostring(track.uri or "")
   local tid = tostring(track.id or "")
-  local rowKey = `trk-{idx}-{uri}`
-  local isPlaying = playingTrackId ~= "" and (tid == playingTrackId or uri:find(playingTrackId, 1, true) ~= nil)
+  local ctxKey = `trk-{idx}-{uri}`
+  local rowTrackKey = extractTrackKey(tid ~= "" and tid or uri)
+  local activeKey = extractTrackKey(playingTrackId)
+  local isPlaying = activeKey ~= "" and (rowTrackKey == activeKey or (uri ~= "" and uri:find(activeKey, 1, true) ~= nil))
   local liked = isTrackLiked(uri ~= "" and uri or tid)
-  contextTracks[rowKey] = { track = track, contextUri = contextUri, listUris = listUris }
+  contextTracks[ctxKey] = { track = track, contextUri = contextUri, listUris = listUris }
 
   local subtitle = tostring(track.artists or "")
   if type(track.album) == "string" and track.album ~= "" then
     subtitle ..= ` · {track.album}`
   end
 
+  local titleNodes = {}
+  if isPlaying then
+    table.insert(titleNodes, ui.glyph({ name = "volume", size = 14, color = "primary" }))
+  end
+  table.insert(titleNodes, ui.label({
+    text = tostring(track.name or ""),
+    fontSize = 13,
+    fontWeight = isPlaying and "bold" or "medium",
+    color = isPlaying and "primary" or "on_surface",
+    maxLines = 1,
+    flexGrow = 1,
+  }))
+
   return ui.row({
-    key = rowKey,
+    key = `{ctxKey}-{if isPlaying then "a" else "i"}`,
     height = TRACK_ROW_HEIGHT,
     gap = 10,
     paddingH = 10,
     paddingV = 6,
     radius = rad(8),
     align = "center",
-    fill = isPlaying and "primary/0.15" or "surface_container",
+    fill = isPlaying and "primary/0.24" or "surface_container",
+    border = isPlaying and "primary" or nil,
+    borderWidth = isPlaying and 1 or 0,
     onClick = function()
-      playTrack(uri, contextUri, tostring(track.albumUri or ""), listUris)
+      playTrack(uri, contextUri, tostring(track.albumUri or ""), listUris, track)
     end,
   }, {
     coverThumb(track.coverPath, 38, "music", 6),
     ui.column({ flexGrow = 1, gap = 2, align = "stretch" }, {
-      ui.label({
-        text = tostring(track.name or ""),
-        fontSize = 13,
-        fontWeight = isPlaying and "bold" or "medium",
-        color = isPlaying and "primary" or "on_surface",
-        maxLines = 1,
-      }),
+      ui.row({ gap = 6, align = "center" }, titleNodes),
       ui.label({
         text = subtitle,
         fontSize = 11,
-        color = "on_surface_variant",
+        color = isPlaying and "on_surface" or "on_surface_variant",
         maxLines = 1,
       }),
     }),
     ui.label({
       text = common.formatMs(track.durationMs),
       fontSize = 11,
-      color = "on_surface_variant",
+      fontWeight = isPlaying and "semibold" or "normal",
+      color = isPlaying and "primary" or "on_surface_variant",
     }),
     ui.button({
       key = `lbtn-{idx}-{uri}-{if liked then "1" else "0"}`,
@@ -1169,7 +1385,7 @@ local function buildTrackRow(track: { [string]: any }, idx: number, contextUri: 
             { id = "copy_uri", label = tr("menu.copy_uri") },
           },
           onActivate = "onTrackMenuAction",
-          context = rowKey,
+          context = ctxKey,
         })
       end,
     }),
@@ -1221,12 +1437,13 @@ local function buildTrackListView(playingTrackId: string)
             tostring(trackList[1].uri or ""),
             trackListContextUri ~= "" and trackListContextUri or nil,
             nil,
-            likedUris
+            likedUris,
+            trackList[1]
           )
         elseif trackListContextUri ~= "" then
-          playTrack(trackListContextUri, nil)
+          playTrack(trackListContextUri, nil, nil, nil, #trackList > 0 and trackList[1] or nil)
         elseif #trackList > 0 then
-          playTrack(tostring(trackList[1].uri or ""), nil)
+          playTrack(tostring(trackList[1].uri or ""), nil, nil, nil, trackList[1])
         end
       end,
     }))
@@ -1631,7 +1848,11 @@ local function buildAlbumView(playingTrackId: string)
         variant = "primary",
         controlSize = "sm",
         onClick = function()
-          playTrack(albumUri, nil)
+          if #tracks > 0 then
+            playTrack(tostring(tracks[1].uri or ""), albumUri, albumUri, nil, tracks[1])
+          else
+            playTrack(albumUri, nil)
+          end
         end,
       })
       else ui.spacer({ width = 0, height = 0 }),
@@ -1730,8 +1951,9 @@ end
 local function buildQueueRow(track: { [string]: any }, idx: number, playingTrackId: string)
   local uri = tostring(track.uri or "")
   local tid = tostring(track.id or "")
-  local rowKey = `qtrk-{idx}-{uri}`
-  local isPlaying = playingTrackId ~= "" and (tid == playingTrackId or uri:find(playingTrackId, 1, true) ~= nil)
+  local rowTrackKey = extractTrackKey(tid ~= "" and tid or uri)
+  local activeKey = extractTrackKey(playingTrackId)
+  local isPlaying = activeKey ~= "" and (rowTrackKey == activeKey or (uri ~= "" and uri:find(activeKey, 1, true) ~= nil))
   local liked = isTrackLiked(uri ~= "" and uri or tid)
 
   local subtitle = tostring(track.artists or "")
@@ -1739,39 +1961,49 @@ local function buildQueueRow(track: { [string]: any }, idx: number, playingTrack
     subtitle ..= ` · {track.album}`
   end
 
+  local titleNodes = {}
+  if isPlaying then
+    table.insert(titleNodes, ui.glyph({ name = "volume", size = 14, color = "primary" }))
+  end
+  table.insert(titleNodes, ui.label({
+    text = tostring(track.name or ""),
+    fontSize = 13,
+    fontWeight = isPlaying and "bold" or "medium",
+    color = isPlaying and "primary" or "on_surface",
+    maxLines = 1,
+    flexGrow = 1,
+  }))
+
   return ui.row({
-    key = rowKey,
+    key = `qtrk-{idx}-{uri}-{if isPlaying then "a" else "i"}`,
     height = TRACK_ROW_HEIGHT,
     gap = 10,
     paddingH = 10,
     paddingV = 6,
     radius = rad(8),
     align = "center",
-    fill = isPlaying and "primary/0.15" or "surface_container",
+    fill = isPlaying and "primary/0.24" or "surface_container",
+    border = isPlaying and "primary" or nil,
+    borderWidth = isPlaying and 1 or 0,
     onClick = function()
-      playTrack(uri, nil, tostring(track.albumUri or ""))
+      playTrack(uri, nil, tostring(track.albumUri or ""), nil, track)
     end,
   }, {
     coverThumb(track.coverPath, 38, "music", 6),
     ui.column({ flexGrow = 1, gap = 2, align = "stretch" }, {
-      ui.label({
-        text = tostring(track.name or ""),
-        fontSize = 13,
-        fontWeight = isPlaying and "bold" or "medium",
-        color = isPlaying and "primary" or "on_surface",
-        maxLines = 1,
-      }),
+      ui.row({ gap = 6, align = "center" }, titleNodes),
       ui.label({
         text = subtitle,
         fontSize = 11,
-        color = "on_surface_variant",
+        color = isPlaying and "on_surface" or "on_surface_variant",
         maxLines = 1,
       }),
     }),
     ui.label({
       text = common.formatMs(track.durationMs),
       fontSize = 11,
-      color = "on_surface_variant",
+      fontWeight = isPlaying and "semibold" or "normal",
+      color = isPlaying and "primary" or "on_surface_variant",
     }),
     ui.button({
       key = `qlike-{idx}-{uri}-{if liked then "1" else "0"}`,
@@ -2628,7 +2860,10 @@ end
 
 render = function()
   local cur = common.currentPlayer(remotePlayer)
-  local playingTrackId = (cur ~= nil and tostring(cur.trackId or "")) or ""
+  local playingTrackId = extractTrackKey(cur ~= nil and cur.trackId or "")
+  if noctalia.nowMs() < optimisticUntilMs and optimisticTrackId ~= "" then
+    playingTrackId = optimisticTrackId
+  end
 
   local headerRow = {
     ui.row({ gap = 8, align = "center" }, {
@@ -2727,6 +2962,16 @@ end)
 noctalia.state.watch("remote_player", function(value)
   if type(value) == "table" then
     local now = noctalia.nowMs()
+    local incomingKey = extractTrackKey(value.trackId or value.uri)
+    if now < optimisticUntilMs and optimisticTrackId ~= "" then
+      if incomingKey ~= "" and incomingKey ~= optimisticTrackId then
+        -- Ignore stale snapshots of the previous track while Spotify is switching
+        return
+      end
+      if incomingKey == optimisticTrackId then
+        optimisticUntilMs = 0
+      end
+    end
     local prevUri = type(remotePlayer) == "table" and tostring(remotePlayer.uri or "") or ""
     local nextUri = tostring(value.uri or "")
     if prevUri ~= "" and nextUri ~= "" and prevUri ~= nextUri then
@@ -2774,7 +3019,7 @@ function onTrackMenuAction(actionId: string, context: string)
   end
   local uri = tostring(entry.track.uri or "")
   if actionId == "play" then
-    playTrack(uri, entry.contextUri, tostring(entry.track.albumUri or ""), entry.listUris)
+    playTrack(uri, entry.contextUri, tostring(entry.track.albumUri or ""), entry.listUris, entry.track)
   elseif actionId == "like" then
     toggleLikeTrack(uri ~= "" and uri or tostring(entry.track.id or ""), tostring(entry.track.name or ""))
   elseif actionId == "radio" then
@@ -2882,6 +3127,9 @@ function onClose()
   hoveredPlaylistId = nil
   startupRetryAtMs = 0
   startupRetryCount = 0
+  coverRetryCount = 0
+  optimisticTrackId = ""
+  optimisticUntilMs = 0
 end
 
 function update()

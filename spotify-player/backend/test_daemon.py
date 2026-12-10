@@ -603,6 +603,84 @@ class DaemonTests(unittest.TestCase):
             self.assertEqual(res_prev["via"], "webapi-restart")
             self.assertTrue(any(p == "/me/player/seek" for _, p, _ in prev_calls))
 
+    def test_full_playlists_with_saved_albums_and_fast_device_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = sd.SpotifyDaemonState(
+                port=19731,
+                data_dir=Path(tmp),
+                cache_dir=Path(tmp) / "cache",
+                mode="webapi",
+                client_id="cid",
+                playback_engine="soloist",
+            )
+            st.webapi.is_authenticated = lambda: True  # type: ignore[method-assign]
+
+            # Simulate 4 pages of playlists (> old 3-page cap) + 1 page of saved albums
+            def fake_req(method, path, query=None, json_body=None):
+                offset = int((query or {}).get("offset") or 0)
+                if path == "/me/playlists":
+                    page = offset // 50
+                    count = 50 if page < 3 else 12
+                    items = [
+                        {"id": f"pl{offset + i}", "uri": f"spotify:playlist:pl{offset + i}", "name": f"PL {offset + i}"}
+                        for i in range(count)
+                    ]
+                    return {"items": items, "next": f"page_{page + 1}" if page < 3 else None}
+                if path == "/me/albums":
+                    return {
+                        "items": [
+                            {
+                                "album": {
+                                    "id": "alb1",
+                                    "uri": "spotify:album:alb1",
+                                    "name": "NieR OST",
+                                    "artists": [{"name": "Keiichi Okabe"}],
+                                    "album_type": "album",
+                                    "release_date": "2017-03-29",
+                                    "total_tracks": 46,
+                                    "images": [],
+                                }
+                            }
+                        ],
+                        "next": None,
+                    }
+                return {}
+
+            st.webapi.request = fake_req  # type: ignore[method-assign]
+            res = st.get_playlists()
+            self.assertEqual(res["playlistCount"], 162)
+            self.assertEqual(res["albumCount"], 1)
+            self.assertEqual(len(res["playlists"]), 163)
+            self.assertEqual(res["playlists"][0]["kind"], "playlist")
+            self.assertEqual(res["playlists"][-1]["kind"], "album")
+            self.assertEqual(res["playlists"][-1]["name"], "NieR OST")
+
+            # Verify cached device ID skips GET /me/player/devices when Soloist WS is active
+            list_calls = {"n": 0}
+            def fake_list_devices():
+                list_calls["n"] += 1
+                return [{"id": "dev_solo_1", "name": "Noctalia", "is_active": True}]
+            st.webapi.list_devices = fake_list_devices  # type: ignore[method-assign]
+            st.soloist.ws.is_connected = lambda: True  # type: ignore[method-assign]
+            st.soloist.ws.auth_info = lambda: (True, True)  # type: ignore[method-assign]
+
+            d1 = st.resolve_playback_device(allow_launch=False)
+            d2 = st.resolve_playback_device(allow_launch=False)
+            self.assertEqual(d1, "dev_solo_1")
+            self.assertEqual(d2, "dev_solo_1")
+            self.assertEqual(list_calls["n"], 1)
+
+            # Verify SoloistManager.start() does not self-deadlock when already running
+            class FakeProc:
+                def poll(self):
+                    return None
+            st.soloist._proc = FakeProc()  # type: ignore[assignment]
+            st.soloist.binary_path = lambda: "/usr/bin/true"  # type: ignore[method-assign]
+            st.soloist.has_api_key = lambda: True  # type: ignore[method-assign]
+            st.soloist._meta["version"] = "1.4.0"
+            info = st.soloist.start()
+            self.assertTrue(info["running"])
+
 
 if __name__ == "__main__":
     unittest.main()
