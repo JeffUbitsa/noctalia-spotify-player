@@ -94,7 +94,7 @@ git -C ~/.local/share/noctalia-spotify-player pull
 
 ```sh
 mkdir -p ~/.local/share/noctalia-spotify-player
-tar -xzf spotify-player-v1.0.3.tar.gz -C ~/.local/share/noctalia-spotify-player
+tar -xzf spotify-player-v1.1.0.tar.gz -C ~/.local/share/noctalia-spotify-player
 noctalia msg plugins source add spotify-player path ~/.local/share/noctalia-spotify-player
 noctalia msg plugins enable jeffubitsa/spotify-player
 ```
@@ -208,6 +208,7 @@ Open the Noctalia launcher and type:
 | `client_id` | `string` | `""` | Spotify Developer Dashboard Client ID for OAuth 2.0 PKCE (`webapi` / `auto` modes). |
 | `daemon_port` | `int` | `19731` | Loopback port (`127.0.0.1`) for the local Python helper HTTP/WebSocket bridge and OAuth callback (`1024`–`65535`). Soloist uses `daemon_port + 1`. |
 | `search_limit` | `int` | `10` | Maximum tracks returned per search (`5`–`25`; Spotify Web API Dev Mode caps at `10`). |
+| `smart_shuffle_count` | `int` | `3` | Number of fresh recommended tracks mixed into the queue per AI Smart Shuffle cycle (`1`–`10`). |
 | `playback_engine` | `select` | `soloist` | Audio playback engine: `soloist` (headless PipeWire), `spotify_desktop` (official client), or `auto`. |
 | `soloist_api_key` | `string` | `""` | Personal Spotify Soloist API key (passed to `soloist setup-api-key` when configured). |
 | `soloist_name` | `string` | `Noctalia` | Spotify Connect device name advertised by the managed `soloist` process. |
@@ -244,7 +245,7 @@ noctalia msg plugin jeffubitsa/spotify-player:service all restart
   - `lrclib.net` — synced and plain lyrics lookup when native Spicetify lyrics are unavailable.
   - Loopback only (`127.0.0.1:<daemon_port>` and `127.0.0.1:<daemon_port + 1>`) — communication between Luau UI entries, `spotify_daemon.py`, `soloist`, and the optional Spicetify bridge.
 - **Local writes:**
-  - Plugin data dir (`~/.local/state/noctalia/plugins/data/jeffubitsa/spotify-player`): OAuth tokens (`webapi_tokens.json`, mode `0600`), Web API config (`webapi_config.json`), and Soloist state (`soloist/`, `soloist_meta.json`).
+  - Plugin data dir (`~/.local/state/noctalia/plugins/data/jeffubitsa/spotify-player`): OAuth tokens (`webapi_tokens.json`, mode `0600`), Web API config (`webapi_config.json`), AI Smart Shuffle anti-repetition history (`smart_shuffle_history.json`), and Soloist state (`soloist/`, `soloist_meta.json`).
   - Cache dir (`$XDG_CACHE_HOME/noctalia-spotify-player` or `~/.cache/noctalia-spotify-player`): cached cover images (`covers/`, capped at 80 MiB), cached lyrics (`lyrics/`), and Soloist audio cache (`soloist/`).
 - **Processes spawned:**
   - `python3 backend/spotify_daemon.py` managed by `service.luau`.

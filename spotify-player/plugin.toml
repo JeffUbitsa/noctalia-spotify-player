@@ -7,7 +7,7 @@
 
 id = "jeffubitsa/spotify-player"
 name = "Spotify Player"
-version = "1.0.3"
+version = "1.1.0"
 plugin_api = 51
 author = "JeffUbitsa"
 license = "MIT"
@@ -53,6 +53,15 @@ description_key = "settings.search_limit.description"
 default = 10
 min = 5
 max = 25
+
+[[setting]]
+key = "smart_shuffle_count"
+type = "int"
+label_key = "settings.smart_shuffle_count.label"
+description_key = "settings.smart_shuffle_count.description"
+default = 3
+min = 1
+max = 10
 
 [[setting]]
 key = "playback_engine"

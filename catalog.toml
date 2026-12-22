@@ -6,8 +6,8 @@
 [[plugin]]
 id = "jeffubitsa/spotify-player"
 name = "Spotify Player"
-version = "1.0.3"
-updated_at = 1796935400
+version = "1.1.0"
+updated_at = 1797972000
 added_at = 1796406752
 author = "JeffUbitsa"
 license = "MIT"

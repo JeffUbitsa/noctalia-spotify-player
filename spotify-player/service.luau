@@ -36,6 +36,7 @@ local function syncConfigToDaemon()
     soloistName = common.soloistName(),
     soloistApiKey = common.soloistApiKey(),
     autoLaunchSpotify = common.autoLaunchSpotify(),
+    smartShuffleCount = common.smartShuffleCount(),
   }, function(data, err)
     if err == nil and type(data) == "table" then
       noctalia.state.set("daemon_status", data)
@@ -76,6 +77,8 @@ local function startEventStream()
         noctalia.state.set("now_cover", { url = lastCoverUrl, path = data.coverPath })
       end
       updateNowPlayingAssets()
+    elseif msg.event == "queue_updated" then
+      noctalia.state.set("queue_rev", noctalia.nowMs())
     end
   end, function(_result)
     eventStream = nil
@@ -105,6 +108,8 @@ local function startDaemon()
     common.soloistName(),
     "--auto-launch-spotify",
     common.autoLaunchSpotify() and "true" or "false",
+    "--smart-shuffle-count",
+    tostring(common.smartShuffleCount()),
   }
   local cid = common.clientId()
   if cid ~= "" then
@@ -178,6 +183,8 @@ local function pollRemotePlayer()
       remotePlayer = data
       noctalia.state.set("remote_player", data)
       updateNowPlayingAssets()
+    elseif msg.event == "queue_updated" then
+      noctalia.state.set("queue_rev", noctalia.nowMs())
     end
   end)
 end

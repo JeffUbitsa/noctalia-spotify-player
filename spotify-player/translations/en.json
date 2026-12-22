@@ -22,6 +22,10 @@
       "label": "Search result limit",
       "description": "Tracks per search (Spotify Web API Dev Mode caps at 10; Spicetify bridge supports up to 25)."
     },
+    "smart_shuffle_count": {
+      "label": "AI Smart Shuffle batch size",
+      "description": "Number of fresh recommended tracks mixed into the queue per AI Smart Shuffle cycle (1–10)."
+    },
     "playback_engine": {
       "label": "Audio playback engine",
       "description": "Choose where audio plays: official headless Spotify Soloist (no Spotify window, PipeWire, Lossless), official Spotify desktop (smart wait), or Auto.",

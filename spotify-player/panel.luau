@@ -4,6 +4,9 @@
 -- the active wallpaper, with zero Electron overhead and full original audio.
 
 local common = require("./common.luau")
+local widgets = require("./panel_widgets.luau")
+local extractTrackKey = common.extractTrackKey
+local normalizeTrackUri = common.normalizeTrackUri
 
 local cornerRadiusScale = 1.0
 local showCloseButton = true
@@ -69,15 +72,12 @@ local volumeDraftPct = nil
 local volSentVal1 = -1
 local volSentVal2 = -1
 local volSentAtMs = 0
-local hoveredTrackKey = nil
-local hoveredPlaylistId = nil
 
 -- Memoization state (keeps scrolling smooth & CPU near 0% without spacer glitches)
 local TRACK_ROW_HEIGHT = 52
 local TRACK_ROW_GAP = 3
 local trackListRev = 0
 local playlistsRev = 0
-local openRev = 0
 local likedMap: { [string]: boolean } = {}
 local likedRev = 0
 local verifiedCovers: { [string]: boolean } = {}
@@ -115,7 +115,6 @@ local likedCache: { [string]: any }? = nil
 local playlistCache: { [string]: { [string]: any } } = {}
 local albumCache: { [string]: { [string]: any } } = {}
 local artistCache: { [string]: { [string]: any } } = {}
-local queueFetchedAtMs = 0
 local scrollPosByList: { [string]: { offset: number, bottomIdx: number } } = {}
 local pendingRevealListKey = ""
 local revealIgnoreListKey = ""
@@ -168,24 +167,6 @@ local function applyRemoteControls(data: any)
   if type(data.loop) == "string" then
     loopMode = data.loop
   end
-end
-
-local function extractTrackKey(raw: any): string
-  local s = tostring(raw or "")
-  if s == "" then
-    return ""
-  end
-  local id = string.match(s, "spotify:track:([%w]+)")
-  if id ~= nil and id ~= "" then
-    return id
-  end
-  if string.find(s, ":", 1, true) ~= nil then
-    local tail = string.match(s, ":([^:]+)$")
-    if tail ~= nil and tail ~= "" then
-      return tail
-    end
-  end
-  return s
 end
 
 local function refreshRemotePlayer(force: boolean?)
@@ -380,20 +361,6 @@ local function removeFromQueue(track: { [string]: any }, idx: number)
       noctalia.notify(tr("queue.removed"), tostring(track.name or ""))
     end
   end)
-end
-
-local function normalizeTrackUri(uriOrId: string?): string
-  local s = noctalia.string.trim(tostring(uriOrId or ""))
-  if s == "" then
-    return ""
-  end
-  if s:sub(1, 14) == "spotify:track:" then
-    return s
-  end
-  if s:find(":", 1, true) == nil then
-    return `spotify:track:{s}`
-  end
-  return ""
 end
 
 local function isTrackLiked(uriOrId: string?): boolean
@@ -630,6 +597,19 @@ local function collectSingleUncachedUrl(item: any, out: { string }, seen: { [str
   end
 end
 
+local function applySingleResolvedCover(item: any, paths: { [string]: string }): boolean
+  if type(item) ~= "table" then
+    return false
+  end
+  local u = item.coverUrl
+  if type(u) == "string" and type(paths[u]) == "string" and paths[u] ~= "" and item.coverPath ~= paths[u] then
+    item.coverPath = paths[u]
+    verifiedCovers[paths[u]] = true
+    return true
+  end
+  return false
+end
+
 local function refreshUncachedCoversInPlace()
   local urls = {}
   local seen = {}
@@ -688,13 +668,8 @@ local function refreshUncachedCoversInPlace()
       changed = true
     end
     if type(artistViewData) == "table" then
-      if type(artistViewData.artist) == "table" then
-        local u = artistViewData.artist.coverUrl
-        if type(u) == "string" and type(paths[u]) == "string" and paths[u] ~= "" and artistViewData.artist.coverPath ~= paths[u] then
-          artistViewData.artist.coverPath = paths[u]
-          verifiedCovers[paths[u]] = true
-          changed = true
-        end
+      if applySingleResolvedCover(artistViewData.artist, paths) then
+        changed = true
       end
       if applyResolvedCovers(artistViewData.tracks or {}, paths) then
         changed = true
@@ -704,26 +679,16 @@ local function refreshUncachedCoversInPlace()
       end
     end
     if type(albumViewData) == "table" then
-      if type(albumViewData.album) == "table" then
-        local u = albumViewData.album.coverUrl
-        if type(u) == "string" and type(paths[u]) == "string" and paths[u] ~= "" and albumViewData.album.coverPath ~= paths[u] then
-          albumViewData.album.coverPath = paths[u]
-          verifiedCovers[paths[u]] = true
-          changed = true
-        end
+      if applySingleResolvedCover(albumViewData.album, paths) then
+        changed = true
       end
       if applyResolvedCovers(albumViewData.tracks or {}, paths) then
         changed = true
       end
     end
     if type(radioViewData) == "table" then
-      if type(radioViewData.seed) == "table" then
-        local u = radioViewData.seed.coverUrl
-        if type(u) == "string" and type(paths[u]) == "string" and paths[u] ~= "" and radioViewData.seed.coverPath ~= paths[u] then
-          radioViewData.seed.coverPath = paths[u]
-          verifiedCovers[paths[u]] = true
-          changed = true
-        end
+      if applySingleResolvedCover(radioViewData.seed, paths) then
+        changed = true
       end
       if applyResolvedCovers(radioViewData.tracks or {}, paths) then
         changed = true
@@ -901,72 +866,6 @@ local function recordListScroll(listKey: string, off: number, maxOff: number, it
   scrollPosByList[listKey] = { offset = off, bottomIdx = bottomIdx }
 end
 
-local function packScrollChildren(rows: { any }, listKey: string): ({ any }, boolean)
-  -- Noctalia caps any single UI container at 256 direct children.
-  -- When a list grows beyond 250 items, group into 10-row columns so tracks #257+
-  -- and the "Load more" button are never dropped.
-  if #rows <= 250 then
-    return rows, false
-  end
-  local chunks = {}
-  local chunkSize = 10
-  local cIdx = 0
-  for startIdx = 1, #rows, chunkSize do
-    cIdx += 1
-    local group = {}
-    local endIdx = math.min(#rows, startIdx + chunkSize - 1)
-    for j = startIdx, endIdx do
-      table.insert(group, rows[j])
-    end
-    table.insert(chunks, ui.column({
-      key = `chunk-{listKey}-{cIdx}`,
-      gap = TRACK_ROW_GAP,
-      align = "stretch",
-    }, group))
-  end
-  return chunks, true
-end
-
-local function extractNodeKey(node: any): string?
-  if type(node) ~= "table" then
-    return nil
-  end
-  if type(node.props) == "table" and type(node.props.key) == "string" and node.props.key ~= "" then
-    return node.props.key
-  end
-  if type(node.key) == "string" and node.key ~= "" then
-    return node.key
-  end
-  return nil
-end
-
-local function findNearestRowKey(rows: { any }, targetIdx: number): string?
-  local n = #rows
-  if n == 0 then
-    return nil
-  end
-  local idx = math.clamp(targetIdx, 1, n)
-  local direct = extractNodeKey(rows[idx])
-  if direct ~= nil then
-    return direct
-  end
-  for delta = 1, 4 do
-    if idx - delta >= 1 then
-      local k = extractNodeKey(rows[idx - delta])
-      if k ~= nil then
-        return k
-      end
-    end
-    if idx + delta <= n then
-      local k = extractNodeKey(rows[idx + delta])
-      if k ~= nil then
-        return k
-      end
-    end
-  end
-  return nil
-end
-
 local function currentScrollListKey(): string?
   if activeView == "liked" then
     return "liked"
@@ -1046,7 +945,7 @@ local function buildCachedScroll(
   gap: number,
   onScrollExtra: ((number, number) -> ())?
 )
-  local scrollChildren, isChunked = packScrollChildren(rows, listKey)
+  local scrollChildren, isChunked = widgets.packScrollChildren(rows, listKey, TRACK_ROW_GAP)
   local revealTarget: string? = nil
   if pendingRevealListKey == listKey and #rows > 0 then
     pendingRevealListKey = ""
@@ -1057,7 +956,7 @@ local function buildCachedScroll(
         local chunkIdx = math.floor((targetIdx - 1) / 10) + 1
         revealTarget = `chunk-{listKey}-{chunkIdx}`
       else
-        revealTarget = findNearestRowKey(rows, targetIdx)
+        revealTarget = widgets.findNearestRowKey(rows, targetIdx)
       end
     end
   end
@@ -1591,7 +1490,6 @@ loadQueue = function(silent: boolean?)
     end
     queueCurrent = type(data.current) == "table" and data.current or nil
     queueItems = type(data.queue) == "table" and data.queue or {}
-    queueFetchedAtMs = noctalia.nowMs()
     if queueCurrent ~= nil then
       checkLikedTracks({ queueCurrent })
     end
@@ -1621,25 +1519,7 @@ end
 -- ── UI Components ────────────────────────────────────────────────────────────
 
 local function coverThumb(path: string?, size: number, fallbackGlyph: string, radiusPx: number)
-  if coverExists(path) then
-    return ui.image({
-      path = path,
-      width = size,
-      height = size,
-      radius = rad(radiusPx),
-      fit = "cover",
-    })
-  end
-  return ui.row({
-    width = size,
-    height = size,
-    radius = rad(radiusPx),
-    fill = "surface",
-    align = "center",
-    justify = "center",
-  }, {
-    ui.glyph({ name = fallbackGlyph, size = math.floor(size * 0.48), color = "on_surface_variant" }),
-  })
+  return widgets.coverThumb(path, coverExists(path), size, fallbackGlyph, rad(radiusPx))
 end
 
 local function navItem(id: string, label: string, glyphName: string)
@@ -2072,14 +1952,7 @@ local function buildTrackListView(playingTrackId: string)
   })
 end
 
-local function albumTypeLabel(atype: string?): string
-  if atype == "single" then
-    return tr("album.type_single")
-  elseif atype == "compilation" then
-    return tr("album.type_compilation")
-  end
-  return tr("album.type_album")
-end
+local albumTypeLabel = widgets.albumTypeLabel
 
 local function buildAlbumRow(album: { [string]: any }, idx: number, returnView: string)
   local alUri = tostring(album.uri or "")
@@ -2497,12 +2370,9 @@ local function buildRadioView(playingTrackId: string)
   })
 end
 
-local function buildQueueRow(track: { [string]: any }, idx: number, playingTrackId: string)
+local function buildQueueRow(track: { [string]: any }, idx: number)
   local uri = tostring(track.uri or "")
   local tid = tostring(track.id or "")
-  local rowTrackKey = extractTrackKey(tid ~= "" and tid or uri)
-  local activeKey = extractTrackKey(playingTrackId)
-  local isPlaying = activeKey ~= "" and (rowTrackKey == activeKey or (uri ~= "" and uri:find(activeKey, 1, true) ~= nil))
   local liked = isTrackLiked(uri ~= "" and uri or tid)
 
   local subtitle = tostring(track.artists or "")
@@ -2510,49 +2380,39 @@ local function buildQueueRow(track: { [string]: any }, idx: number, playingTrack
     subtitle ..= ` · {track.album}`
   end
 
-  local titleNodes = {}
-  if isPlaying then
-    table.insert(titleNodes, ui.glyph({ name = "volume", size = 14, color = "primary" }))
-  end
-  table.insert(titleNodes, ui.label({
-    text = tostring(track.name or ""),
-    fontSize = 13,
-    fontWeight = isPlaying and "bold" or "medium",
-    color = isPlaying and "primary" or "on_surface",
-    maxLines = 1,
-    flexGrow = 1,
-  }))
-
   return ui.row({
-    key = `qtrk-{idx}-{uri}-{if isPlaying then "a" else "i"}`,
+    key = `qtrk-{idx}-{uri}`,
     height = TRACK_ROW_HEIGHT,
     gap = 10,
     paddingH = 10,
     paddingV = 6,
     radius = rad(8),
     align = "center",
-    fill = isPlaying and "primary/0.24" or "surface_container",
-    border = isPlaying and "primary" or nil,
-    borderWidth = isPlaying and 1 or 0,
+    fill = "surface_container",
     onClick = function()
       playTrack(uri, nil, tostring(track.albumUri or ""), nil, track)
     end,
   }, {
     coverThumb(track.coverPath, 38, "music", 6),
     ui.column({ flexGrow = 1, gap = 2, align = "stretch" }, {
-      ui.row({ gap = 6, align = "center" }, titleNodes),
+      ui.label({
+        text = tostring(track.name or ""),
+        fontSize = 13,
+        fontWeight = "medium",
+        color = "on_surface",
+        maxLines = 1,
+      }),
       ui.label({
         text = subtitle,
         fontSize = 11,
-        color = isPlaying and "on_surface" or "on_surface_variant",
+        color = "on_surface_variant",
         maxLines = 1,
       }),
     }),
     ui.label({
       text = common.formatMs(track.durationMs),
       fontSize = 11,
-      fontWeight = isPlaying and "semibold" or "normal",
-      color = isPlaying and "primary" or "on_surface_variant",
+      color = "on_surface_variant",
     }),
     ui.button({
       key = `qlike-{idx}-{uri}-{if liked then "1" else "0"}`,
@@ -2606,7 +2466,7 @@ local function buildQueueView(playingTrackId: string)
       table.insert(rows, ui.label({ text = tr("queue.empty"), color = "on_surface_variant", fontSize = 13 }))
     else
       for i, t in ipairs(queueItems) do
-        table.insert(rows, buildQueueRow(t, i, playingTrackId))
+        table.insert(rows, buildQueueRow(t, i))
       end
     end
   end
@@ -3587,6 +3447,12 @@ noctalia.state.watch("lyrics", function(value)
   end
 end)
 
+noctalia.state.watch("queue_rev", function(_value)
+  if activeView == "queue" and activeBackend() ~= "none" and not queueLoading then
+    loadQueue(true)
+  end
+end)
+
 function onTrackMenuAction(actionId: string, context: string)
   local entry = contextTracks[context]
   if type(entry) ~= "table" or type(entry.track) ~= "table" then
@@ -3713,8 +3579,6 @@ function onClose()
   volumeDraftPct = nil
   volSentVal1 = -1
   volSentVal2 = -1
-  hoveredTrackKey = nil
-  hoveredPlaylistId = nil
   startupRetryAtMs = 0
   startupRetryCount = 0
   coverRetryCount = 0

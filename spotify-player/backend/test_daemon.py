@@ -250,9 +250,20 @@ class DaemonTests(unittest.TestCase):
                 playback_engine="soloist",
             )
             st.remove_from_queue("spotify:track:bad1")
-            self.assertTrue(st._should_auto_skip_removed("spotify:track:bad1", "buffering"))
+            st.close()
+            # Survives daemon restart via removed_queue.json persistence
+            st2 = sd.SpotifyDaemonState(
+                Path(tmp) / "data",
+                Path(tmp) / "cache",
+                0,
+                "webapi",
+                "",
+                playback_engine="soloist",
+            )
+            self.assertTrue(st2._should_auto_skip_removed("spotify:track:bad1", "buffering"))
             # Second time should NOT skip because the single removal was consumed
-            self.assertFalse(st._should_auto_skip_removed("spotify:track:bad1", "playing"))
+            self.assertFalse(st2._should_auto_skip_removed("spotify:track:bad1", "playing"))
+            st2.close()
 
     def test_liked_check_and_toggle_webapi(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -711,6 +722,118 @@ class DaemonTests(unittest.TestCase):
             }))
             self.assertEqual(len(published), 1)
             self.assertEqual(published[0]["trackId"], "NEW2")
+            st.close()
+
+    def test_deduplicate_queue_items_loops_and_cycles(self) -> None:
+        cur = {"uri": "spotify:track:ashes", "name": "Ashes of Dreams"}
+        r1 = {"uri": "spotify:track:rasp", "name": "Raspberry Plant"}
+        r2 = {"uri": "spotify:track:this_time", "name": "This Time"}
+
+        # 1. Exact screenshot bug: 2 Smart Shuffle tracks followed by 18 repeat copies of Now Playing
+        raw_q = [r1, r2, *[dict(cur) for _ in range(18)]]
+        cleaned = sd.deduplicate_queue_items(cur, raw_q, loop_mode="Playlist")
+        self.assertEqual([x["uri"] for x in cleaned], ["spotify:track:rasp", "spotify:track:this_time"])
+
+        # 2. Explicit single-track Repeat ('Track') keeps 1 upcoming copy instead of 20
+        cleaned_track_loop = sd.deduplicate_queue_items(cur, [dict(cur) for _ in range(20)], loop_mode="Track")
+        self.assertEqual([x["uri"] for x in cleaned_track_loop], ["spotify:track:ashes"])
+
+        # 3. 3-track EP with partial-period tail: [R1, B, C, Cur, B, C, Cur, B] -> [R1, B, C]
+        b = {"uri": "spotify:track:ep_b"}
+        c = {"uri": "spotify:track:ep_c"}
+        ep_q = [r1, b, c, cur, b, c, cur, b]
+        cleaned_ep = sd.deduplicate_queue_items(cur, ep_q, loop_mode="Playlist")
+        self.assertEqual([x["uri"] for x in cleaned_ep], ["spotify:track:rasp", "spotify:track:ep_b", "spotify:track:ep_c"])
+
+        # 4. Intentional user double-enqueue at front of normal playlist is preserved
+        manual = [{"uri": "spotify:track:x"}, {"uri": "spotify:track:x"}, {"uri": "spotify:track:t1"}, {"uri": "spotify:track:t2"}]
+        cleaned_manual = sd.deduplicate_queue_items(cur, manual, loop_mode="None")
+        self.assertEqual([x["uri"] for x in cleaned_manual], ["spotify:track:x", "spotify:track:x", "spotify:track:t1", "spotify:track:t2"])
+
+    def test_smart_shuffle_recommender_diversity_history_and_batch_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            api = sd.SpotifyWebApiClient(data_dir, 19731)
+            api._tokens = {"access_token": "tok", "expires_at": time.time() + 3600, "client_id": "cid"}
+
+            # Mock recently played + diverse candidate pools across multiple artists
+            api.get_recently_played_uris = lambda limit=35: ["spotify:track:recent1"]  # type: ignore[method-assign]
+
+            pool_tracks = [
+                {"id": f"c{i}", "uri": f"spotify:track:c{i}", "name": f"Song {i}", "artists": f"Artist {i % 6}", "album": "Alb", "durationMs": 180000, "coverUrl": ""}
+                for i in range(1, 19)
+            ] + [
+                {"id": "recent1", "uri": "spotify:track:recent1", "name": "Heard", "artists": "Artist 9", "album": "Alb", "durationMs": 180000, "coverUrl": ""},
+            ]
+            api.search = lambda q, limit=10, rich=False, offset=0: {"tracks": list(pool_tracks)}  # type: ignore[method-assign]
+            api.request = lambda m, p, q=None, b=None: {"items": [], "total": 0}  # type: ignore[method-assign]
+
+            rec1 = sd.SmartRecommender(data_dir)
+            snap = {"uri": "spotify:track:now", "title": "Now", "artists": "Seed Artist"}
+            cur_q = [{"uri": "spotify:track:c1"}]
+
+            batch1 = rec1.pick_smart_shuffle_uris(api, count=5, current_snap=snap, current_queue=cur_q)
+            self.assertEqual(len(batch1), 5)
+            self.assertEqual(len(set(batch1)), 5)
+            self.assertNotIn("spotify:track:now", batch1)
+            self.assertNotIn("spotify:track:c1", batch1)
+            self.assertNotIn("spotify:track:recent1", batch1)
+            for u in batch1:
+                rec1.record_injected(u)
+
+            # Simulate daemon restart: new SmartRecommender loads 48h history from disk and avoids batch1!
+            rec2 = sd.SmartRecommender(data_dir)
+            batch2 = rec2.pick_smart_shuffle_uris(api, count=5, current_snap=snap, current_queue=[])
+            self.assertEqual(len(batch2), 5)
+            self.assertTrue(set(batch1).isdisjoint(set(batch2)))
+
+            # Low-watermark replenishment triggers before pending injected queue empties out
+            for u in batch2[:3]:
+                rec2.record_injected(u)
+            # 3 pending -> start 1st -> 2 pending (> low_watermark=1) -> False
+            self.assertFalse(rec2.on_track_started(batch2[0], batch_count=3))
+            # start 2nd -> 1 pending (<= low_watermark=1) -> True (replenish now!)
+            self.assertTrue(rec2.on_track_started(batch2[1], batch_count=3))
+
+    def test_config_smart_shuffle_count_and_album_context_play(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cache_dir = Path(tmp) / "cache"
+            st = sd.SpotifyDaemonState(data_dir, cache_dir, 0, "webapi", "cid", smart_shuffle_count=4)
+            server = sd.ReusableThreadingHTTPServer(("127.0.0.1", 0), sd.make_handler(st))
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                cfg_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/config",
+                    data=json.dumps({"smartShuffleCount": 7}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(cfg_req, timeout=5) as r:
+                    status = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(status["smartShuffleCount"], 7)
+                self.assertEqual(st.smart_shuffle_count, 7)
+
+                # Verify single-track play with album_uri uses Web API album context instead of 1-track Soloist WS loop
+                st.webapi.is_authenticated = lambda: True  # type: ignore[method-assign]
+                st.soloist.is_running = lambda: True  # type: ignore[method-assign]
+                st.soloist.ws.auth_info = lambda: (True, True)  # type: ignore[method-assign]
+                st.resolve_playback_device = lambda allow_launch=True, force_refresh=False: "dev-noc"  # type: ignore[method-assign]
+                ws_calls: list[str] = []
+                web_calls: list[tuple[str | None, str | None]] = []
+                st.soloist.ws.send_command = lambda cmd, **kw: (ws_calls.append(cmd), True)[1]  # type: ignore[method-assign]
+                st.webapi.play = lambda uri=None, context_uri=None, device_id=None, album_uri=None, uris=None: web_calls.append((uri, album_uri))  # type: ignore[method-assign]
+
+                res = st.play(uri="spotify:track:t1", album_uri="spotify:album:alb1")
+                self.assertEqual(res["backend"], "webapi")
+                self.assertEqual(ws_calls, [])
+                self.assertEqual(web_calls, [("spotify:track:t1", "spotify:album:alb1")])
+            finally:
+                st.close()
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

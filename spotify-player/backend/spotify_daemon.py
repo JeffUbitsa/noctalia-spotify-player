@@ -1,2227 +1,96 @@
 #!/usr/bin/env python3
-"""Unified local daemon for the Noctalia Spotify Player plugin.
+"""Noctalia Spotify Player local daemon & modular backend orchestrator.
 
-Supports:
-  - Hybrid library/control backends:
-      1. Spicetify Local Bridge (WebSocket on /ws) — zero Web API needed.
-      2. Official Spotify Web API (OAuth 2.0 PKCE + auto token refresh).
-  - Hybrid audio playback engines (selectable in plugin settings):
-      1. Spotify Soloist (official headless Spotify Connect daemon -> PipeWire,
-         24-bit/44.1 kHz Lossless, zero Electron, local WebSocket/ctl control,
-         automatic 90-day build updater).
-      2. Official Spotify desktop client (with smart 15s device-registration wait).
-      3. Auto (active Connect device -> Soloist -> official Spotify desktop).
-  - Full local control via `soloist ctl`, local MPRIS/D-Bus, and Web API fallback.
-  - Background parallel cover art cache & synced lyrics (Spicetify -> LRCLIB).
-
-Pure Python 3 standard library — zero third-party packages required.
+Exposes a loopback-only HTTP/WebSocket/NDJSON API on 127.0.0.1:<port> uniting:
+  - Official headless Spotify Soloist engine (PipeWire, Lossless, real-time WS)
+  - Direct local Spicetify WebSocket bridge (/ws)
+  - Spotify Web API (OAuth 2.0 PKCE, library, search, Connect device management)
+  - AI Smart Shuffle & Track Radio discovery engine (recommender.py)
+  - Cover art cache & LRCLIB synced lyrics service (storage.py)
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import html
-import http.client
 import json
 import os
-import re
-import secrets
 import shutil
 import signal
-import socket
-import ssl
-import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-SPOTIFY_API = "https://api.spotify.com/v1"
-SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
-SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
-SPOTIFY_SCOPES = " ".join([
-    "user-read-playback-state",
-    "user-modify-playback-state",
-    "user-read-currently-playing",
-    "playlist-read-private",
-    "playlist-read-collaborative",
-    "user-library-read",
-    "user-library-modify",
-    "user-top-read",
-])
-MPRIS_BUS = "org.mpris.MediaPlayer2.spotify"
-MPRIS_PATH = "/org/mpris/MediaPlayer2"
-MPRIS_PLAYER = "org.mpris.MediaPlayer2.Player"
-WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-COVER_MAX_BYTES = 80 * 1024 * 1024
-COVER_MAX_FILE = 4 * 1024 * 1024
-
-
-def atomic_write_json(path: Path, data: Any, private: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".tmp.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-            fh.flush()
-            if private:
-                os.fchmod(fh.fileno(), 0o600)
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-
-
-def read_json(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def parse_lrc(lrc_text: str) -> list[dict[str, Any]]:
-    """Parse LRC synced lyrics into sorted [{timeMs, text}] entries."""
-    lines: list[dict[str, Any]] = []
-    tag_re = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
-    for raw_line in lrc_text.splitlines():
-        tags = list(tag_re.finditer(raw_line))
-        if not tags:
-            continue
-        text = tag_re.sub("", raw_line).strip()
-        for m in tags:
-            mins = int(m.group(1))
-            secs = int(m.group(2))
-            frac = m.group(3) or "0"
-            if len(frac) == 1:
-                ms = int(frac) * 100
-            elif len(frac) == 2:
-                ms = int(frac) * 10
-            else:
-                ms = int(frac[:3])
-            time_ms = (mins * 60 + secs) * 1000 + ms
-            lines.append({"timeMs": time_ms, "text": text})
-    lines.sort(key=lambda item: item["timeMs"])
-    return lines
-
-
-class CoverCache:
-    """Thread-safe local cover image cache for Noctalia ui.image."""
-
-    def __init__(self, cache_dir: Path) -> None:
-        self.dir = cache_dir / "covers"
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self._inflight: set[str] = set()
-        self._lock = threading.Lock()
-        self._pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="cover")
-        self._last_prune = 0.0
-
-    def _path_for(self, url: str) -> Path:
-        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
-        return self.dir / f"{digest}.img"
-
-    def resolve(
-        self,
-        url: str | None,
-        wait: bool = False,
-        on_ready: Any = None,
-    ) -> str:
-        if not url or not isinstance(url, str):
-            return ""
-        if url.startswith("file://"):
-            p = urllib.parse.unquote(url[7:])
-            return p if os.path.isfile(p) else ""
-        if os.path.isabs(url) and os.path.isfile(url):
-            return url
-        if not (url.startswith("http://") or url.startswith("https://")):
-            return ""
-        dest = self._path_for(url)
-        if dest.is_file() and dest.stat().st_size > 0:
-            return str(dest)
-        if wait:
-            self._download(url, dest, on_ready)
-            return str(dest) if dest.is_file() and dest.stat().st_size > 0 else ""
-        with self._lock:
-            if url not in self._inflight:
-                self._inflight.add(url)
-                self._pool.submit(self._download, url, dest, on_ready)
-        return ""
-
-    def _download(self, url: str, dest: Path, on_ready: Any = None) -> None:
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "NoctaliaSpotifyPlayer/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = resp.read(COVER_MAX_FILE + 1)
-            if not data or len(data) > COVER_MAX_FILE:
-                return
-            fd, tmp = tempfile.mkstemp(dir=str(self.dir), prefix="dl.")
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(data)
-                os.replace(tmp, dest)
-            finally:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-            if callable(on_ready):
-                try:
-                    on_ready(url, str(dest))
-                except Exception:
-                    pass
-            self._maybe_prune()
-        except Exception:
-            pass
-        finally:
-            with self._lock:
-                self._inflight.discard(url)
-
-    def _maybe_prune(self) -> None:
-        now = time.time()
-        if now - self._last_prune < 300:
-            return
-        self._last_prune = now
-        try:
-            entries = []
-            total = 0
-            for p in self.dir.iterdir():
-                if not p.is_file():
-                    continue
-                st = p.stat()
-                total += st.st_size
-                entries.append((st.st_mtime, st.st_size, p))
-            if total <= COVER_MAX_BYTES:
-                return
-            entries.sort(key=lambda e: e[0])
-            for _, sz, p in entries:
-                try:
-                    p.unlink()
-                    total -= sz
-                except OSError:
-                    pass
-                if total <= COVER_MAX_BYTES * 0.75:
-                    break
-        except OSError:
-            pass
-
-
-class EventBroadcaster:
-    """Lightweight thread-safe pub/sub for real-time NDJSON streaming on /api/events."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._subs: list[tuple[threading.Condition, list[str]]] = []
-
-    def subscribe(self) -> tuple[threading.Condition, list[str]]:
-        cond = threading.Condition()
-        q: list[str] = []
-        sub = (cond, q)
-        with self._lock:
-            self._subs.append(sub)
-        return sub
-
-    def unsubscribe(self, sub: tuple[threading.Condition, list[str]]) -> None:
-        with self._lock:
-            try:
-                self._subs.remove(sub)
-            except ValueError:
-                pass
-
-    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
-        line = json.dumps({"event": event_type, "data": payload}, ensure_ascii=False)
-        with self._lock:
-            subs = list(self._subs)
-        for cond, q in subs:
-            with cond:
-                if len(q) >= 32:
-                    q.pop(0)
-                q.append(line)
-                cond.notify()
-
-
-class SoloistWsClient:
-    """Persistent pure-stdlib RFC 6455 WebSocket client to Soloist's local WS."""
-
-    def __init__(
-        self,
-        host: str,
-        port: int,
-        covers: CoverCache,
-        events: EventBroadcaster,
-    ) -> None:
-        self.host = host
-        self.port = port
-        self.covers = covers
-        self.events = events
-        self._lock = threading.Lock()
-        self._sock: socket.socket | None = None
-        self._stop = False
-        self._connected = False
-        self._logged_in = False
-        self._is_active = False
-        self._device_name = ""
-        self._snapshot: dict[str, Any] = {}
-        self._snapshot_mono = 0.0
-        self._smart_shuffle = False
-        self._expected_uri = ""
-        self._expected_until = 0.0
-        self._thread: threading.Thread | None = None
-        self.on_track_loading: Any = None
-        self.on_track_started: Any = None
-        self.on_auth_state: Any = None
-
-    def set_expected_track(self, uri: str, ttl: float = 5.0) -> None:
-        if not uri or not uri.startswith("spotify:track:"):
-            return
-        with self._lock:
-            self._expected_uri = uri
-            self._expected_until = time.monotonic() + max(0.5, ttl)
-
-    def _is_stale_for_expected_locked(self, snap_uri: str) -> bool:
-        if not self._expected_uri or time.monotonic() >= self._expected_until:
-            return False
-        if snap_uri == self._expected_uri:
-            self._expected_until = 0.0
-            return False
-        return True
-
-    def set_smart_shuffle(self, enabled: bool) -> None:
-        with self._lock:
-            self._smart_shuffle = bool(enabled)
-
-    def is_smart_shuffle(self) -> bool:
-        with self._lock:
-            return self._smart_shuffle
-
-    def _parse_options_locked(self, opts: dict[str, Any]) -> tuple[bool, str, str]:
-        shuf = bool(opts.get("shuffle"))
-        modes = opts.get("modes") if isinstance(opts.get("modes"), dict) else {}
-        ctx_enh = str(modes.get("context_enhancement") or "NONE").upper()
-        native_smart = ctx_enh in ("RECOMMENDATION", "SMART_SHUFFLE")
-        if not shuf:
-            self._smart_shuffle = False
-        elif native_smart:
-            self._smart_shuffle = True
-        shuf_mode = "smart" if (shuf and (native_smart or self._smart_shuffle)) else ("on" if shuf else "off")
-        repeat_map = {"off": "None", "context": "Playlist", "track": "Track"}
-        loop = repeat_map.get(str(opts.get("repeat", "off")).lower(), "None")
-        return shuf, shuf_mode, loop
-
-    def start(self) -> None:
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._stop = False
-            self._thread = threading.Thread(target=self._run_loop, daemon=True, name="soloist-ws")
-            self._thread.start()
-
-    def stop(self) -> None:
-        with self._lock:
-            self._stop = True
-            sock = self._sock
-            self._sock = None
-            self._connected = False
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
-
-    def is_connected(self) -> bool:
-        with self._lock:
-            return self._connected
-
-    def auth_info(self) -> tuple[bool, bool]:
-        with self._lock:
-            return self._logged_in, self._is_active
-
-    def _project_locked(self) -> dict[str, Any] | None:
-        if not self._snapshot:
-            return None
-        snap = dict(self._snapshot)
-        age = max(0.0, time.monotonic() - self._snapshot_mono)
-        if snap.get("active") and snap.get("isPlaying"):
-            dur = int(snap.get("durationMs") or 0)
-            speed = float(snap.get("speed") or 1.0)
-            proj = int(snap.get("basePositionMs", 0) + age * 1000.0 * speed)
-            snap["positionMs"] = min(proj, dur) if dur > 0 else proj
-        return snap
-
-    def get_snapshot(self) -> dict[str, Any] | None:
-        with self._lock:
-            if not self._connected or not self._snapshot:
-                return None
-            return self._project_locked()
-
-    def send_command(self, command: str, **params: Any) -> bool:
-        msg: dict[str, Any] = {"type": "command", "command": command}
-        msg.update(params)
-        payload = json.dumps(msg).encode("utf-8")
-        with self._lock:
-            sock = self._sock
-            if sock is None or not self._connected:
-                return False
-            try:
-                self._send_masked_frame(sock, 0x1, payload)
-                return True
-            except OSError:
-                self._connected = False
-                self._sock = None
-                return False
-
-    def _send_masked_frame(self, sock: socket.socket, opcode: int, data: bytes) -> None:
-        mask = os.urandom(4)
-        header = bytearray([0x80 | (opcode & 0x0F)])
-        length = len(data)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
-        sock.sendall(bytes(header) + mask + masked)
-
-    def _recv_exact(self, sock: socket.socket, n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = sock.recv(n - len(buf))
-            if not chunk:
-                raise ConnectionError("EOF")
-            buf.extend(chunk)
-        return bytes(buf)
-
-    def _read_frame(self, sock: socket.socket) -> tuple[bool, int, bytes]:
-        head = self._recv_exact(sock, 2)
-        fin = (head[0] & 0x80) != 0
-        opcode = head[0] & 0x0F
-        masked = (head[1] & 0x80) != 0
-        length = head[1] & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self._recv_exact(sock, 2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self._recv_exact(sock, 8))[0]
-        if length > 8 * 1024 * 1024:
-            raise ConnectionError("Frame too large")
-        mask = self._recv_exact(sock, 4) if masked else b""
-        payload = bytearray(self._recv_exact(sock, length)) if length > 0 else bytearray()
-        if masked and length > 0:
-            for i in range(length):
-                payload[i] ^= mask[i & 3]
-        return fin, opcode, bytes(payload)
-
-    def _run_loop(self) -> None:
-        while not self._stop:
-            sock: socket.socket | None = None
-            try:
-                sock = socket.create_connection((self.host, self.port), timeout=3.0)
-                key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-                req = (
-                    f"GET / HTTP/1.1\r\n"
-                    f"Host: {self.host}:{self.port}\r\n"
-                    f"Upgrade: websocket\r\n"
-                    f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\n"
-                    f"Sec-WebSocket-Version: 13\r\n\r\n"
-                )
-                sock.sendall(req.encode("ascii"))
-                resp = b""
-                while b"\r\n\r\n" not in resp and len(resp) < 8192:
-                    chunk = sock.recv(1024)
-                    if not chunk:
-                        raise ConnectionError("Handshake EOF")
-                    resp += chunk
-                if b" 101 " not in resp.split(b"\r\n", 1)[0]:
-                    raise ConnectionError("WS upgrade rejected")
-
-                sock.settimeout(None)
-                with self._lock:
-                    self._sock = sock
-                    self._connected = True
-
-                frag_buf = bytearray()
-                frag_op: int | None = None
-                while not self._stop:
-                    fin, opcode, payload = self._read_frame(sock)
-                    if opcode == 0x8:
-                        break
-                    if opcode == 0x9:
-                        self._send_masked_frame(sock, 0xA, payload)
-                        continue
-                    if opcode == 0xA:
-                        continue
-                    if opcode in (0x1, 0x2):
-                        if fin:
-                            self._handle_frame(payload.decode("utf-8", errors="replace"))
-                        else:
-                            frag_op = opcode
-                            frag_buf = bytearray(payload)
-                    elif opcode == 0x0 and frag_op is not None:
-                        frag_buf.extend(payload)
-                        if fin:
-                            full = bytes(frag_buf)
-                            frag_buf.clear()
-                            frag_op = None
-                            self._handle_frame(full.decode("utf-8", errors="replace"))
-            except OSError:
-                pass
-            except Exception:
-                pass
-            finally:
-                with self._lock:
-                    if self._sock is sock:
-                        self._sock = None
-                    self._connected = False
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-            if not self._stop:
-                time.sleep(1.0)
-
-    @staticmethod
-    def _anchor_position(pos_obj: dict[str, Any], is_playing: bool, duration_ms: int) -> tuple[int, float]:
-        raw_pos = int(pos_obj.get("position_ms") or 0)
-        speed = float(pos_obj.get("speed", 1.0 if is_playing else 0.0))
-        ts_ms = int(pos_obj.get("timestamp_ms") or 0)
-        if speed > 0 and ts_ms > 0:
-            now_epoch_ms = int(time.time() * 1000)
-            elapsed = max(0, now_epoch_ms - ts_ms)
-            # Clamp clock skew to sane bounds (< 6h)
-            if elapsed < 6 * 3600 * 1000:
-                raw_pos = int(raw_pos + elapsed * speed)
-        if duration_ms > 0:
-            raw_pos = max(0, min(raw_pos, duration_ms))
-        else:
-            raw_pos = max(0, raw_pos)
-        return raw_pos, speed
-
-    def _on_cover_ready(self, cover_url: str, local_path: str) -> None:
-        push_snap = None
-        with self._lock:
-            if self._snapshot.get("coverUrl") == cover_url:
-                self._snapshot["coverPath"] = local_path
-                push_snap = self._project_locked()
-        if push_snap is not None:
-            self.events.publish("now_playing", push_snap)
-
-    def _handle_frame(self, raw: str) -> None:
-        try:
-            msg = json.loads(raw)
-        except ValueError:
-            return
-        if not isinstance(msg, dict):
-            return
-        mtype = msg.get("type")
-        if mtype == "auth_state":
-            logged_in = bool(msg.get("logged_in"))
-            is_active = bool(msg.get("is_active"))
-            with self._lock:
-                self._logged_in = logged_in
-                self._is_active = is_active
-                if msg.get("device_name"):
-                    self._device_name = str(msg["device_name"])
-            if callable(self.on_auth_state):
-                try:
-                    self.on_auth_state(logged_in, is_active)
-                except Exception:
-                    pass
-            return
-
-        if mtype == "volume_changed":
-            vol = msg.get("volume")
-            if isinstance(vol, (int, float)):
-                with self._lock:
-                    if self._snapshot:
-                        self._snapshot["volume"] = max(0.0, min(1.0, float(vol) / 100.0))
-                        snap = self._project_locked()
-                    else:
-                        snap = None
-                if snap is not None:
-                    self.events.publish("now_playing", snap)
-            return
-
-        if mtype == "options_changed":
-            opts = msg.get("options") if isinstance(msg.get("options"), dict) else msg
-            if isinstance(opts, dict):
-                with self._lock:
-                    if self._snapshot:
-                        shuf, shuf_mode, loop_mode = self._parse_options_locked(opts)
-                        self._snapshot["shuffle"] = shuf
-                        self._snapshot["shuffleMode"] = shuf_mode
-                        self._snapshot["loop"] = loop_mode
-                        snap = self._project_locked()
-                    else:
-                        snap = None
-                if snap is not None:
-                    self.events.publish("now_playing", snap)
-            return
-
-        if mtype == "position_sync":
-            pos_obj = msg.get("position") if isinstance(msg.get("position"), dict) else msg
-            if isinstance(pos_obj, dict) and "position_ms" in pos_obj:
-                with self._lock:
-                    if self._snapshot:
-                        dur = int(self._snapshot.get("durationMs") or 0)
-                        has_speed = "speed" in pos_obj
-                        speed_val = float(pos_obj.get("speed", 1.0 if self._snapshot.get("isPlaying") else 0.0))
-                        # If Soloist transitioned out of buffering into playing, speed > 0 confirms playing!
-                        if has_speed:
-                            self._snapshot["speed"] = speed_val
-                            if speed_val > 0:
-                                self._snapshot["isPlaying"] = True
-                                self._snapshot["status"] = "Playing"
-                            elif speed_val == 0 and self._snapshot.get("rawStatus") != "buffering":
-                                self._snapshot["isPlaying"] = False
-                                self._snapshot["status"] = "Paused"
-                        pos_ms, eff_speed = self._anchor_position(
-                            pos_obj,
-                            bool(self._snapshot.get("isPlaying")),
-                            dur,
-                        )
-                        self._snapshot["basePositionMs"] = pos_ms
-                        self._snapshot["positionMs"] = pos_ms
-                        self._snapshot["speed"] = eff_speed
-                        self._snapshot_mono = time.monotonic()
-                        snap_uri = str(self._snapshot.get("uri") or "")
-                        snap = None if self._is_stale_for_expected_locked(snap_uri) else self._project_locked()
-                    else:
-                        snap = None
-                if snap is not None:
-                    self.events.publish("now_playing", snap)
-            return
-
-        if mtype == "playback_changed":
-            # playback_changed is a status-only delta ({"type":"playback_changed","status":"playing"|"paused"|"buffering"|"idle"})
-            # without an `item` payload — never wipe _snapshot on it!
-            status_raw = str(msg.get("status") or "").lower()
-            with self._lock:
-                if status_raw == "idle":
-                    self._snapshot = {"active": False, "isPlaying": False, "status": "Stopped"}
-                    self._snapshot_mono = time.monotonic()
-                    snap = None if self._is_stale_for_expected_locked("") else dict(self._snapshot)
-                elif self._snapshot and self._snapshot.get("active"):
-                    self._snapshot["rawStatus"] = status_raw
-                    if status_raw == "playing":
-                        self._snapshot["isPlaying"] = True
-                        self._snapshot["status"] = "Playing"
-                        self._snapshot["speed"] = 1.0
-                    elif status_raw == "paused":
-                        cur = self._project_locked()
-                        if cur is not None:
-                            self._snapshot["basePositionMs"] = cur["positionMs"]
-                            self._snapshot["positionMs"] = cur["positionMs"]
-                            self._snapshot_mono = time.monotonic()
-                        self._snapshot["isPlaying"] = False
-                        self._snapshot["status"] = "Paused"
-                        self._snapshot["speed"] = 0.0
-                    # For "buffering", keep current position & wait for position_sync
-                    snap_uri = str(self._snapshot.get("uri") or "")
-                    if status_raw in ("playing", "paused") and not self._is_stale_for_expected_locked(snap_uri):
-                        snap = self._project_locked()
-                    else:
-                        snap = None
-                else:
-                    snap = None
-            if snap is not None:
-                self.events.publish("now_playing", snap)
-            return
-
-        if mtype == "playback_state":
-            item = msg.get("item") if isinstance(msg.get("item"), dict) else None
-            is_active = bool(msg.get("is_active", True))
-            if not item or not item.get("uri"):
-                snap = {"active": False, "isPlaying": False, "status": "Stopped"}
-                with self._lock:
-                    self._is_active = is_active
-                    self._snapshot = snap
-                    self._snapshot_mono = time.monotonic()
-                self.events.publish("now_playing", snap)
-                return
-
-            dec = item.get("decorations") if isinstance(item.get("decorations"), dict) else {}
-            ident = dec.get("identity") if isinstance(dec.get("identity"), dict) else {}
-            vis = dec.get("visual_identity") if isinstance(dec.get("visual_identity"), dict) else {}
-            covers_list = vis.get("cover") if isinstance(vis.get("cover"), list) else []
-            cover_url = ""
-            for pref in ("default", "large", "small"):
-                for c in covers_list:
-                    if isinstance(c, dict) and c.get("size") == pref and c.get("url"):
-                        cover_url = str(c["url"])
-                        break
-                if cover_url:
-                    break
-            if not cover_url and covers_list and isinstance(covers_list[0], dict):
-                cover_url = str(covers_list[0].get("url") or "")
-
-            parent = dec.get("parent") if isinstance(dec.get("parent"), dict) else {}
-            p_ent = parent.get("entity") if isinstance(parent.get("entity"), dict) else {}
-            p_dec = p_ent.get("decorations") if isinstance(p_ent.get("decorations"), dict) else {}
-            p_id = p_dec.get("identity") if isinstance(p_dec.get("identity"), dict) else {}
-            album_name = str(p_id.get("name") or "")
-
-            creators = dec.get("creators") if isinstance(dec.get("creators"), list) else []
-            artist_names: list[str] = []
-            for cr in creators:
-                if not isinstance(cr, dict):
-                    continue
-                ent = cr.get("entity") if isinstance(cr.get("entity"), dict) else cr
-                cdec = ent.get("decorations") if isinstance(ent.get("decorations"), dict) else {}
-                cid = cdec.get("identity") if isinstance(cdec.get("identity"), dict) else {}
-                if cid.get("name"):
-                    artist_names.append(str(cid["name"]))
-
-            pb = dec.get("playback") if isinstance(dec.get("playback"), dict) else {}
-            duration_ms = int(pb.get("duration_ms") or 0)
-            pos_obj = msg.get("position") if isinstance(msg.get("position"), dict) else {}
-            status_raw = str(msg.get("status") or "").lower()
-            pos_speed = float(pos_obj.get("speed") or 0.0)
-            is_playing = status_raw == "playing" or pos_speed > 0
-            opts = msg.get("options") if isinstance(msg.get("options"), dict) else {}
-            uri = str(item.get("uri") or "")
-            # Auto-skip tracks the user removed from queue the instant Soloist starts loading them
-            if uri and callable(self.on_track_loading):
-                try:
-                    if self.on_track_loading(uri, status_raw):
-                        self.send_command("skip_next")
-                        return
-                except Exception:
-                    pass
-            vol = float(msg.get("volume", 85)) / 100.0
-            cover_path = self.covers.resolve(cover_url, wait=False, on_ready=self._on_cover_ready)
-
-            prev_uri = ""
-            with self._lock:
-                dev_name = self._device_name or "Noctalia"
-                prev_uri = str(self._snapshot.get("uri") or "")
-                prev = self._snapshot if prev_uri == uri else {}
-                prev_proj = self._project_locked() if prev else None
-                shuf, shuf_mode, loop_mode = self._parse_options_locked(opts)
-                artists_str = ", ".join(artist_names) or str(prev.get("artists") or "")
-                eff_duration = duration_ms if duration_ms > 0 else int(prev.get("durationMs") or 0)
-                eff_cover_url = cover_url or str(prev.get("coverUrl") or "")
-                eff_cover_path = cover_path or (
-                    str(prev.get("coverPath") or "") if eff_cover_url == prev.get("coverUrl") else ""
-                )
-                pos_ms, eff_speed = self._anchor_position(pos_obj, is_playing, eff_duration)
-                # While buffering the same track, don't jump back to 0 if position is missing/0
-                if status_raw == "buffering" and pos_ms == 0 and prev_proj is not None:
-                    pos_ms = int(prev_proj.get("positionMs") or 0)
-                snap = {
-                    "active": True,
-                    "isPlaying": is_playing,
-                    "status": "Playing" if is_playing else "Paused",
-                    "rawStatus": status_raw,
-                    "speed": eff_speed,
-                    "trackId": uri.split(":")[-1] if uri else "",
-                    "uri": uri,
-                    "title": str(ident.get("name") or prev.get("title") or ""),
-                    "artists": artists_str,
-                    "album": album_name or str(prev.get("album") or ""),
-                    "durationMs": eff_duration,
-                    "basePositionMs": pos_ms,
-                    "positionMs": pos_ms,
-                    "coverUrl": eff_cover_url,
-                    "coverPath": eff_cover_path,
-                    "volume": max(0.0, min(1.0, vol)),
-                    "shuffle": shuf,
-                    "shuffleMode": shuf_mode,
-                    "loop": loop_mode,
-                    "deviceName": dev_name,
-                    "deviceType": "Speaker",
-                    "source": "soloist",
-                }
-                self._is_active = is_active
-                self._snapshot = snap
-                self._snapshot_mono = time.monotonic()
-                stale_for_expected = self._is_stale_for_expected_locked(uri)
-
-            if uri and uri != prev_uri and callable(self.on_track_started):
-                try:
-                    self.on_track_started(uri, artists_str)
-                except Exception:
-                    pass
-
-            if status_raw != "buffering" and not stale_for_expected:
-                self.events.publish("now_playing", snap)
-
-
-class SoloistManager:
-    """Supervises a user-installed headless Spotify Soloist binary (PipeWire, Lossless)."""
-
-    def __init__(
-        self,
-        data_dir: Path,
-        cache_dir: Path,
-        ws_port: int,
-        covers: CoverCache,
-        events: EventBroadcaster,
-        device_name: str = "Noctalia",
-        api_key: str = "",
-    ) -> None:
-        self.data_dir = data_dir / "soloist"
-        self.cache_dir = cache_dir / "soloist"
-        self.meta_path = data_dir / "soloist_meta.json"
-        self.local_bin = Path.home() / ".local" / "bin" / "soloist"
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.ws_port = ws_port
-        self.ws_addr = f"127.0.0.1:{ws_port}"
-        self.device_name = device_name.strip() or "Noctalia"
-        self._lock = threading.RLock()
-        self._proc: subprocess.Popen[str] | None = None
-        self._last_line = ""
-        self._login_failed = False
-        self._started_mono = 0.0
-        self._meta: dict[str, Any] = read_json(self.meta_path) or {}
-        self.ws = SoloistWsClient("127.0.0.1", ws_port, covers, events)
-        if api_key.strip():
-            self.save_api_key(api_key.strip())
-
-    def binary_path(self) -> str | None:
-        if self.local_bin.is_file() and os.access(self.local_bin, os.X_OK):
-            return str(self.local_bin)
-        found = shutil.which("soloist")
-        return found
-
-    def is_installed(self) -> bool:
-        return self.binary_path() is not None
-
-    def has_api_key(self) -> bool:
-        cred_dir = self.data_dir / "credentials"
-        if cred_dir.is_dir():
-            for p in cred_dir.iterdir():
-                if p.is_file() and p.stat().st_size > 0:
-                    return True
-        return bool(self._meta.get("has_api_key"))
-
-    def is_running(self) -> bool:
-        with self._lock:
-            return self._proc is not None and self._proc.poll() is None
-
-    def get_version(self) -> str:
-        bin_path = self.binary_path()
-        if not bin_path:
-            return ""
-        try:
-            res = subprocess.run(
-                [bin_path, "--version"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=3.0,
-                check=False,
-            )
-            return res.stdout.strip().splitlines()[0] if res.stdout.strip() else ""
-        except Exception:
-            return ""
-
-    def save_api_key(self, api_key: str) -> bool:
-        key = api_key.strip()
-        if not key:
-            return False
-        bin_path = self.binary_path()
-        if not bin_path:
-            return False
-        key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-        if self._meta.get("api_key_hash") == key_hash and self.has_api_key():
-            return True
-        try:
-            res = subprocess.run(
-                [bin_path, "setup-api-key", "--data-dir", str(self.data_dir)],
-                input=key + "\n",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=8.0,
-                check=False,
-            )
-            if res.returncode == 0:
-                self._meta["has_api_key"] = True
-                self._meta["api_key_hash"] = key_hash
-                atomic_write_json(self.meta_path, self._meta, private=True)
-                return True
-        except Exception:
-            pass
-        return False
-
-    def ctl(self, *args: str, timeout: float = 4.0) -> tuple[bool, str]:
-        bin_path = self.binary_path()
-        if not bin_path or not self.is_running():
-            return False, "Soloist is not running"
-        cmd = [bin_path, "ctl", "--data-dir", str(self.data_dir), "--ws", self.ws_addr, *args]
-        try:
-            res = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            return res.returncode == 0, res.stdout.strip()
-        except Exception as exc:
-            return False, str(exc)
-
-    def ctl_status(self) -> dict[str, Any]:
-        ok, out = self.ctl("status", timeout=2.0)
-        if not ok:
-            return {"ok": False, "raw": out}
-        low = out.lower()
-        paired = "logged in: yes" in low or "logged in: true" in low
-        if "logged in: no" in low or "logged in: false" in low:
-            paired = False
-        active = "active: yes" in low or "active: true" in low
-        return {"ok": True, "paired": paired, "active": active, "raw": out}
-
-    def ctl_now(self) -> dict[str, Any] | None:
-        ok, out = self.ctl("now", "--json", timeout=2.5)
-        if not ok or not out:
-            return None
-        try:
-            data = json.loads(out)
-            return data if isinstance(data, dict) else None
-        except ValueError:
-            return None
-
-    def info(self) -> dict[str, Any]:
-        with self._lock:
-            running = self._proc is not None and self._proc.poll() is None
-            last_line = self._last_line
-        version = str(self._meta.get("version") or "")
-        if not version and self.is_installed():
-            version = self.get_version()
-            if version:
-                self._meta["version"] = version
-                atomic_write_json(self.meta_path, self._meta, private=True)
-        ws_connected = self.ws.is_connected()
-        ws_logged_in, ws_active = self.ws.auth_info()
-        if running and ws_connected:
-            paired = ws_logged_in
-            status_text = f"ws: connected ({self.ws_addr}), logged in: {'yes' if paired else 'no'}, active: {'yes' if ws_active else 'no'}"
-        else:
-            ctl_st = self.ctl_status() if running else {"ok": False, "paired": False, "raw": ""}
-            paired = bool(ctl_st.get("paired"))
-            status_text = str(ctl_st.get("raw") or "")
-        return {
-            "installed": self.is_installed(),
-            "running": running,
-            "hasApiKey": self.has_api_key(),
-            "paired": paired,
-            "wsConnected": ws_connected,
-            "statusText": status_text,
-            "deviceName": self.device_name,
-            "wsAddr": self.ws_addr,
-            "version": version,
-            "lastLine": last_line,
-        }
-
-    def configure(
-        self,
-        device_name: str | None = None,
-        api_key: str | None = None,
-    ) -> bool:
-        changed = False
-        if api_key and api_key.strip():
-            old_hash = self._meta.get("api_key_hash")
-            if self.save_api_key(api_key.strip()) and self._meta.get("api_key_hash") != old_hash:
-                changed = True
-        with self._lock:
-            if device_name is not None:
-                clean = device_name.strip() or "Noctalia"
-                if clean != self.device_name:
-                    self.device_name = clean
-                    changed = True
-            was_running = self._proc is not None and self._proc.poll() is None
-        if changed and was_running:
-            self.stop()
-            self.start()
-        return changed
-
-    def start(self) -> dict[str, Any]:
-        bin_path = self.binary_path()
-        if not bin_path:
-            raise RuntimeError(
-                "Spotify Soloist binary was not found on PATH or at ~/.local/bin/soloist. "
-                "Install it following https://developer.spotify.com/documentation/soloist."
-            )
-        if not self.has_api_key():
-            raise RuntimeError("Spotify Soloist API Key is not set in plugin settings.")
-        with self._lock:
-            already_running = self._proc is not None and self._proc.poll() is None
-        if already_running:
-            return self.info()
-
-        cmd = [
-            bin_path,
-            "--device-name",
-            self.device_name,
-            "--data-dir",
-            str(self.data_dir),
-            "--cache-dir",
-            str(self.cache_dir),
-            "--initial-volume",
-            "85",
-            "--ws",
-            self.ws_addr,
-        ]
-        with self._lock:
-            self._last_line = "Starting Spotify Soloist..."
-            self._login_failed = False
-            self._started_mono = time.monotonic()
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            self._proc = proc
-
-        threading.Thread(target=self._watch_output, args=(proc,), daemon=True).start()
-        self.ws.start()
-        return self.info()
-
-    def needs_login_restart(self) -> bool:
-        if not self.is_running():
-            return False
-        logged_in, _ = self.ws.auth_info()
-        if logged_in:
-            return False
-        with self._lock:
-            failed = self._login_failed
-            age = time.monotonic() - self._started_mono if self._started_mono > 0 else 0.0
-        return failed or (self.ws.is_connected() and age >= 3.0) or age >= 6.0
-
-    def restart(self) -> dict[str, Any]:
-        self.stop()
-        time.sleep(0.4)
-        return self.start()
-
-    def _watch_output(self, proc: subprocess.Popen[str]) -> None:
-        assert proc.stdout is not None
-        try:
-            for raw in proc.stdout:
-                line = raw.strip()
-                if not line:
-                    continue
-                low = line.lower()
-                with self._lock:
-                    self._last_line = line[:240]
-                    if "login failed" in low:
-                        self._login_failed = True
-        except Exception:
-            pass
-
-    def stop(self) -> None:
-        self.ws.stop()
-        with self._lock:
-            proc = self._proc
-            self._proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-
-
-class SpicetifyBridge:
-    """Minimal RFC 6455 WebSocket bridge to the Spicetify extension inside Spotify."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._conn: socket.socket | None = None
-        self._client_info: dict[str, Any] = {}
-        self._pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
-        self._connected_at = 0.0
-
-    def is_connected(self) -> bool:
-        with self._lock:
-            return self._conn is not None
-
-    def info(self) -> dict[str, Any]:
-        with self._lock:
-            return {
-                "connected": self._conn is not None,
-                "connectedAt": self._connected_at,
-                "client": dict(self._client_info),
-            }
-
-    def accept_websocket(self, sock: socket.socket, headers: Any) -> None:
-        ws_key = headers.get("Sec-WebSocket-Key", "").strip()
-        if not ws_key:
-            return
-        accept = base64.b64encode(
-            hashlib.sha1((ws_key + WS_MAGIC).encode("ascii")).digest()
-        ).decode("ascii")
-        handshake = (
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Accept: {accept}\r\n"
-            "\r\n"
-        )
-        sock.sendall(handshake.encode("ascii"))
-        sock.settimeout(None)
-
-        with self._lock:
-            old = self._conn
-            self._conn = sock
-            self._connected_at = time.time()
-            self._client_info = {}
-        if old is not None:
-            try:
-                old.close()
-            except OSError:
-                pass
-
-        try:
-            while True:
-                opcode, payload = self._read_frame(sock)
-                if opcode is None or opcode == 0x8:
-                    break
-                if opcode == 0x9:
-                    self._send_frame(sock, 0xA, payload)
-                    continue
-                if opcode in (0x1, 0x2):
-                    self._handle_message(payload.decode("utf-8", errors="replace"))
-        except OSError:
-            pass
-        finally:
-            with self._lock:
-                if self._conn is sock:
-                    self._conn = None
-                    self._client_info = {}
-                for req_id, (ev, box) in list(self._pending.items()):
-                    box["error"] = "Spicetify bridge disconnected"
-                    ev.set()
-                    self._pending.pop(req_id, None)
-            try:
-                sock.close()
-            except OSError:
-                pass
-
-    def _recv_exact(self, sock: socket.socket, n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = sock.recv(n - len(buf))
-            if not chunk:
-                raise ConnectionError("EOF")
-            buf.extend(chunk)
-        return bytes(buf)
-
-    def _read_frame(self, sock: socket.socket) -> tuple[int | None, bytes]:
-        head = self._recv_exact(sock, 2)
-        b0, b1 = head[0], head[1]
-        opcode = b0 & 0x0F
-        masked = (b1 & 0x80) != 0
-        length = b1 & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self._recv_exact(sock, 2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self._recv_exact(sock, 8))[0]
-        if length > 16 * 1024 * 1024:
-            raise ConnectionError("Frame too large")
-        mask = self._recv_exact(sock, 4) if masked else b""
-        payload = bytearray(self._recv_exact(sock, length)) if length > 0 else bytearray()
-        if masked and length > 0:
-            for i in range(length):
-                payload[i] ^= mask[i & 3]
-        return opcode, bytes(payload)
-
-    def _send_frame(self, sock: socket.socket, opcode: int, data: bytes) -> None:
-        header = bytearray([0x80 | (opcode & 0x0F)])
-        length = len(data)
-        if length < 126:
-            header.append(length)
-        elif length < 65536:
-            header.append(126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(127)
-            header.extend(struct.pack("!Q", length))
-        sock.sendall(bytes(header) + data)
-
-    def _handle_message(self, raw: str) -> None:
-        try:
-            msg = json.loads(raw)
-        except ValueError:
-            return
-        if not isinstance(msg, dict):
-            return
-        if msg.get("type") == "hello":
-            with self._lock:
-                self._client_info = {
-                    "version": msg.get("version", ""),
-                    "user": msg.get("user", ""),
-                    "product": msg.get("product", ""),
-                }
-            return
-        req_id = msg.get("id")
-        if not isinstance(req_id, str):
-            return
-        with self._lock:
-            entry = self._pending.pop(req_id, None)
-        if entry is not None:
-            ev, box = entry
-            if msg.get("ok"):
-                box["result"] = msg.get("result")
-            else:
-                box["error"] = str(msg.get("error") or "Bridge request failed")
-            ev.set()
-
-    def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 8.0) -> Any:
-        req_id = secrets.token_hex(8)
-        ev = threading.Event()
-        box: dict[str, Any] = {}
-        payload = json.dumps({"id": req_id, "method": method, "params": params or {}}).encode("utf-8")
-        with self._lock:
-            conn = self._conn
-            if conn is None:
-                raise RuntimeError("Spicetify bridge is not connected")
-            self._pending[req_id] = (ev, box)
-            try:
-                self._send_frame(conn, 0x1, payload)
-            except OSError as exc:
-                self._pending.pop(req_id, None)
-                self._conn = None
-                raise RuntimeError(f"Spicetify bridge write failed: {exc}") from exc
-        if not ev.wait(timeout):
-            with self._lock:
-                self._pending.pop(req_id, None)
-            raise TimeoutError(f"Spicetify bridge timed out on '{method}'")
-        if "error" in box:
-            raise RuntimeError(box["error"])
-        return box.get("result")
-
-
-class MprisController:
-    """Direct local D-Bus MPRIS controller for the running Spotify desktop app."""
-
-    @staticmethod
-    def is_running() -> bool:
-        try:
-            res = subprocess.run(
-                ["busctl", "--user", "status", MPRIS_BUS],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=1.5,
-                check=False,
-            )
-            return res.returncode == 0
-        except Exception:
-            return False
-
-    @staticmethod
-    def call(method: str, sig: str = "", *args: str) -> bool:
-        cmd = ["busctl", "--user", "call", MPRIS_BUS, MPRIS_PATH, MPRIS_PLAYER, method]
-        if sig:
-            cmd.append(sig)
-            cmd.extend(args)
-        try:
-            res = subprocess.run(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
-            )
-            return res.returncode == 0
-        except Exception:
-            return False
-
-    @staticmethod
-    def set_prop(prop: str, sig: str, value: str) -> bool:
-        cmd = ["busctl", "--user", "set-property", MPRIS_BUS, MPRIS_PATH, MPRIS_PLAYER, prop, sig, value]
-        try:
-            res = subprocess.run(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-                check=False,
-            )
-            return res.returncode == 0
-        except Exception:
-            return False
-
-    @staticmethod
-    def get_prop(prop: str) -> Any:
-        cmd = ["busctl", "--user", "--json=short", "get-property", MPRIS_BUS, MPRIS_PATH, MPRIS_PLAYER, prop]
-        try:
-            res = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            if res.returncode != 0:
-                return None
-            return json.loads(res.stdout).get("data")
-        except Exception:
-            return None
-
-    def get_controls(self) -> dict[str, Any]:
-        if not self.is_running():
-            return {"running": False, "volume": 1.0, "shuffle": False, "loop": "None"}
-        vol = self.get_prop("Volume")
-        shuf = self.get_prop("Shuffle")
-        loop = self.get_prop("LoopStatus")
-        return {
-            "running": True,
-            "volume": float(vol) if isinstance(vol, (int, float)) else 1.0,
-            "shuffle": bool(shuf) if isinstance(shuf, bool) else False,
-            "loop": str(loop) if isinstance(loop, str) else "None",
-        }
-
-    def seek_ms(self, position_ms: int, track_id: str | None = None) -> bool:
-        pos_us = max(0, int(position_ms)) * 1000
-        if not track_id:
-            meta = self.get_prop("Metadata")
-            if isinstance(meta, dict):
-                tid_obj = meta.get("mpris:trackid")
-                if isinstance(tid_obj, dict):
-                    track_id = tid_obj.get("data")
-                elif isinstance(tid_obj, str):
-                    track_id = tid_obj
-        if track_id and track_id.startswith("/"):
-            return self.call("SetPosition", "ox", track_id, str(pos_us))
-        cur_us = self.get_prop("Position")
-        if isinstance(cur_us, (int, float)):
-            return self.call("Seek", "x", str(pos_us - int(cur_us)))
-        return False
-
-    def open_uri(self, uri: str) -> bool:
-        return self.call("OpenUri", "s", uri)
-
-    def quit(self) -> bool:
-        if not self.is_running():
-            return True
-        if shutil.which("busctl"):
-            try:
-                subprocess.run(
-                    ["busctl", "--user", "call", MPRIS_BUS, MPRIS_PATH, "org.mpris.MediaPlayer2", "Quit"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3.0,
-                    check=False,
-                )
-            except Exception:
-                pass
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                if not self.is_running():
-                    return True
-                time.sleep(0.25)
-        if shutil.which("pkill"):
-            try:
-                subprocess.run(
-                    ["pkill", "-TERM", "-x", "spotify"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2.0,
-                    check=False,
-                )
-            except Exception:
-                pass
-            deadline = time.monotonic() + 2.5
-            while time.monotonic() < deadline:
-                if not self.is_running():
-                    return True
-                time.sleep(0.25)
-            try:
-                subprocess.run(
-                    ["pkill", "-KILL", "-x", "spotify"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2.0,
-                    check=False,
-                )
-            except Exception:
-                pass
-        return not self.is_running()
-
-
-class SpotifyWebApiClient:
-    """Official Spotify Web API client with built-in OAuth 2.0 PKCE auth."""
-
-    def __init__(self, data_dir: Path, port: int) -> None:
-        self.data_dir = data_dir
-        self.port = port
-        self.token_path = data_dir / "webapi_tokens.json"
-        self.config_path = data_dir / "webapi_config.json"
-        self._user_id = ""
-        self._lock = threading.Lock()
-        self._token_lock = threading.Lock()
-        self._tokens: dict[str, Any] = read_json(self.token_path) or {}
-        self._cfg: dict[str, Any] = read_json(self.config_path) or {}
-        self._pending_auth: dict[str, Any] | None = None
-        self._rate_limit_until = 0.0
-
-    @property
-    def redirect_uri(self) -> str:
-        return f"http://127.0.0.1:{self.port}/auth/callback"
-
-    def set_client_id(self, client_id: str) -> None:
-        cid = client_id.strip()
-        with self._lock:
-            if cid and cid != self._cfg.get("client_id"):
-                self._cfg["client_id"] = cid
-                atomic_write_json(self.config_path, self._cfg, private=True)
-
-    def get_client_id(self) -> str:
-        with self._lock:
-            return str(self._cfg.get("client_id") or "").strip()
-
-    def is_authenticated(self) -> bool:
-        with self._lock:
-            return bool(self._tokens.get("refresh_token") or self._tokens.get("access_token"))
-
-    def logout(self) -> None:
-        with self._lock:
-            self._tokens = {}
-            try:
-                self.token_path.unlink()
-            except OSError:
-                pass
-
-    def start_pkce_auth(self, client_id: str | None = None) -> dict[str, Any]:
-        if client_id:
-            self.set_client_id(client_id)
-        cid = self.get_client_id()
-        if not cid:
-            raise RuntimeError("Spotify Client ID is not configured")
-        verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).decode("ascii").rstrip("=")
-        challenge = base64.urlsafe_b64encode(
-            hashlib.sha256(verifier.encode("ascii")).digest()
-        ).decode("ascii").rstrip("=")
-        state = secrets.token_urlsafe(16)
-        with self._lock:
-            self._pending_auth = {
-                "verifier": verifier,
-                "state": state,
-                "client_id": cid,
-                "created_at": time.time(),
-            }
-        params = urllib.parse.urlencode({
-            "client_id": cid,
-            "response_type": "code",
-            "redirect_uri": self.redirect_uri,
-            "code_challenge_method": "S256",
-            "code_challenge": challenge,
-            "state": state,
-            "scope": SPOTIFY_SCOPES,
-        })
-        auth_url = f"{SPOTIFY_AUTH_URL}?{params}"
-        opened = False
-        try:
-            subprocess.Popen(
-                ["xdg-open", auth_url],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            opened = True
-        except Exception:
-            try:
-                opened = webbrowser.open(auth_url)
-            except Exception:
-                opened = False
-        return {"authUrl": auth_url, "redirectUri": self.redirect_uri, "opened": opened}
-
-    @staticmethod
-    def _is_transient_transport_error(exc: BaseException) -> bool:
-        if isinstance(exc, urllib.error.HTTPError):
-            return False
-        return isinstance(
-            exc,
-            (
-                urllib.error.URLError,
-                ssl.SSLError,
-                TimeoutError,
-                socket.timeout,
-                ConnectionError,
-                http.client.HTTPException,
-                OSError,
-            ),
-        )
-
-    def _urlopen_with_retry(
-        self,
-        req: urllib.request.Request,
-        timeout: float = 12.0,
-        retries: int = 4,
-        retry_5xx: bool = False,
-    ) -> tuple[int, bytes]:
-        last_exc: BaseException | None = None
-        attempts = max(1, int(retries))
-        for attempt in range(attempts):
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    return int(resp.status), resp.read()
-            except urllib.error.HTTPError as exc:
-                if retry_5xx and exc.code in (500, 502, 503, 504) and attempt < attempts - 1:
-                    last_exc = exc
-                    time.sleep(0.45 * (2 ** attempt))
-                    continue
-                raise
-            except Exception as exc:
-                if self._is_transient_transport_error(exc):
-                    last_exc = exc
-                    if attempt < attempts - 1:
-                        time.sleep(0.45 * (2 ** attempt))
-                        continue
-                    raise RuntimeError(
-                        "Temporary network/VPN interruption while connecting to Spotify. Retrying..."
-                    ) from exc
-                raise
-        raise RuntimeError(
-            f"Temporary network/VPN interruption while connecting to Spotify: {last_exc}"
-        )
-
-    def finish_pkce_callback(self, code: str, state: str) -> tuple[bool, str]:
-        with self._lock:
-            pending = self._pending_auth
-            self._pending_auth = None
-        if not pending or pending.get("state") != state:
-            return False, "Invalid or expired OAuth state. Please start login again from Noctalia."
-        body = urllib.parse.urlencode({
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": self.redirect_uri,
-            "client_id": pending["client_id"],
-            "code_verifier": pending["verifier"],
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            SPOTIFY_TOKEN_URL,
-            data=body,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
-        )
-        try:
-            _, raw = self._urlopen_with_retry(req, timeout=12, retries=3, retry_5xx=True)
-            token_data = json.loads(raw.decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            return False, f"Spotify token exchange failed ({exc.code}): {err_body}"
-        except Exception as exc:
-            return False, f"Token exchange failed: {exc}"
-
-        expires_in = int(token_data.get("expires_in", 3600))
-        saved = {
-            "access_token": token_data.get("access_token", ""),
-            "refresh_token": token_data.get("refresh_token", ""),
-            "expires_at": time.time() + expires_in,
-            "client_id": pending["client_id"],
-            "scope": token_data.get("scope", ""),
-        }
-        with self._lock:
-            self._tokens = saved
-            atomic_write_json(self.token_path, saved, private=True)
-        return True, "Spotify connected! You can close this tab and return to Noctalia."
-
-    def _get_access_token(self) -> str:
-        with self._lock:
-            tokens = dict(self._tokens)
-        access = tokens.get("access_token")
-        expires_at = float(tokens.get("expires_at") or 0)
-        if access and time.time() < expires_at - 45:
-            return access
-
-        # Serialize refresh calls so parallel boot requests (playlists + liked + status)
-        # do not race on accounts.spotify.com while VPN/network is coming up.
-        with self._token_lock:
-            with self._lock:
-                tokens = dict(self._tokens)
-            access = tokens.get("access_token")
-            expires_at = float(tokens.get("expires_at") or 0)
-            if access and time.time() < expires_at - 45:
-                return access
-            refresh = tokens.get("refresh_token")
-            cid = tokens.get("client_id") or self.get_client_id()
-            if not refresh or not cid:
-                raise RuntimeError("Not authenticated with Spotify Web API")
-            body = urllib.parse.urlencode({
-                "grant_type": "refresh_token",
-                "refresh_token": refresh,
-                "client_id": cid,
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                SPOTIFY_TOKEN_URL,
-                data=body,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                method="POST",
-            )
-            try:
-                _, raw = self._urlopen_with_retry(req, timeout=12, retries=4, retry_5xx=True)
-                data = json.loads(raw.decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="replace")
-                raise RuntimeError(f"Token refresh failed ({exc.code}): {detail}") from exc
-            new_tokens = {
-                "access_token": data["access_token"],
-                "refresh_token": data.get("refresh_token") or refresh,
-                "expires_at": time.time() + int(data.get("expires_in", 3600)),
-                "client_id": cid,
-                "scope": data.get("scope") or tokens.get("scope", ""),
-            }
-            with self._lock:
-                self._tokens = new_tokens
-                atomic_write_json(self.token_path, new_tokens, private=True)
-            return new_tokens["access_token"]
-
-    def request(
-        self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
-        json_body: Any = None,
-    ) -> Any:
-        now = time.time()
-        if now < self._rate_limit_until:
-            wait_s = max(1, int(self._rate_limit_until - now))
-            raise RuntimeError(f"Spotify API rate-limited; retry in {wait_s}s")
-
-        token = self._get_access_token()
-        url = f"{SPOTIFY_API}{path}"
-        if query:
-            qs = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
-            if qs:
-                url = f"{url}?{qs}"
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-        }
-        data = None
-        if json_body is not None:
-            data = json.dumps(json_body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        elif method in ("PUT", "POST"):
-            data = b""
-
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        is_get = method.upper() == "GET"
-        try:
-            status_code, raw = self._urlopen_with_retry(
-                req,
-                timeout=12,
-                retries=4 if is_get else 3,
-                retry_5xx=is_get,
-            )
-            if status_code == 204 or not raw or not raw.strip():
-                return {}
-            text = raw.decode("utf-8", errors="replace").strip()
-            try:
-                return json.loads(text)
-            except ValueError:
-                return {"ok": True, "raw": text}
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429:
-                retry_after = exc.headers.get("Retry-After", "10")
-                try:
-                    delay = max(1, int(retry_after))
-                except ValueError:
-                    delay = 10
-                self._rate_limit_until = time.time() + delay
-                raise RuntimeError(f"Spotify API rate-limited; retry in {delay}s") from exc
-            err_text = exc.read().decode("utf-8", errors="replace")
-            try:
-                err_msg = json.loads(err_text).get("error", {}).get("message") or err_text
-            except ValueError:
-                err_msg = err_text or f"HTTP {exc.code}"
-            raise RuntimeError(f"Spotify API {exc.code}: {err_msg}") from exc
-
-    def list_devices_checked(self) -> tuple[bool, list[dict[str, Any]]]:
-        try:
-            data = self.request("GET", "/me/player/devices")
-            return True, list(data.get("devices") or [])
-        except Exception:
-            return False, []
-
-    def list_devices(self) -> list[dict[str, Any]]:
-        _, devs = self.list_devices_checked()
-        return devs
-
-    def get_player_state(self) -> dict[str, Any]:
-        try:
-            data = self.request("GET", "/me/player")
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
-
-    @staticmethod
-    def _norm_track(raw: dict[str, Any] | None) -> dict[str, Any] | None:
-        if not isinstance(raw, dict):
-            return None
-        uri = raw.get("uri") or ""
-        if not uri:
-            return None
-        artists = raw.get("artists") or []
-        artist_names = [a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")]
-        album_obj = raw.get("album") if isinstance(raw.get("album"), dict) else {}
-        images = album_obj.get("images") or raw.get("images") or []
-        cover_url = ""
-        if images:
-            sorted_imgs = sorted(images, key=lambda img: abs((img.get("width") or 300) - 300))
-            cover_url = sorted_imgs[0].get("url", "")
-        return {
-            "id": raw.get("id") or uri.split(":")[-1],
-            "uri": uri,
-            "name": raw.get("name") or "",
-            "artists": ", ".join(artist_names),
-            "album": album_obj.get("name") or "",
-            "albumUri": album_obj.get("uri") or "",
-            "durationMs": int(raw.get("duration_ms") or 0),
-            "coverUrl": cover_url,
-            "explicit": bool(raw.get("explicit")),
-        }
-
-    def get_playlists(self) -> list[dict[str, Any]]:
-        playlists: list[dict[str, Any]] = []
-        offset = 0
-        # Paginate all user playlists (safety cap: 40 pages = 2,000 playlists)
-        for _ in range(40):
-            data = self.request("GET", "/me/playlists", {"limit": 50, "offset": offset})
-            items = data.get("items") or []
-            if not items:
-                break
-            for pl in items:
-                if not isinstance(pl, dict):
-                    continue
-                images = pl.get("images") or []
-                cover_url = images[0].get("url", "") if images else ""
-                tracks_meta = pl.get("items") or pl.get("tracks") or {}
-                total = tracks_meta.get("total", 0) if isinstance(tracks_meta, dict) else 0
-                owner = pl.get("owner") if isinstance(pl.get("owner"), dict) else {}
-                playlists.append({
-                    "kind": "playlist",
-                    "id": pl.get("id", ""),
-                    "uri": pl.get("uri", ""),
-                    "name": pl.get("name") or "Untitled",
-                    "owner": owner.get("display_name") or owner.get("id") or "",
-                    "total": int(total),
-                    "coverUrl": cover_url,
-                })
-            if not data.get("next") or len(items) < 50:
-                break
-            offset += len(items)
-        return playlists
-
-    def get_saved_albums(self) -> list[dict[str, Any]]:
-        albums: list[dict[str, Any]] = []
-        offset = 0
-        # Paginate all saved albums in the user's library
-        for _ in range(40):
-            data = self.request("GET", "/me/albums", {"limit": 50, "offset": offset})
-            items = data.get("items") or []
-            if not items:
-                break
-            for entry in items:
-                if not isinstance(entry, dict):
-                    continue
-                norm = self._norm_album(entry.get("album"))
-                if not norm:
-                    continue
-                norm["kind"] = "album"
-                norm["owner"] = norm.get("artists", "")
-                norm["total"] = int(norm.get("totalTracks") or 0)
-                albums.append(norm)
-            if not data.get("next") or len(items) < 50:
-                break
-            offset += len(items)
-        return albums
-
-    def get_playlist_tracks(self, playlist_id: str, limit: int = 50, offset: int = 0) -> dict[str, Any]:
-        data = None
-        for suffix in ("items", "tracks"):
-            try:
-                data = self.request(
-                    "GET",
-                    f"/playlists/{urllib.parse.quote(playlist_id)}/{suffix}",
-                    {"limit": min(limit, 50), "offset": offset},
-                )
-                break
-            except RuntimeError as exc:
-                if suffix == "items" and ("404" in str(exc) or "400" in str(exc)):
-                    continue
-                raise
-        assert isinstance(data, dict)
-        tracks: list[dict[str, Any]] = []
-        for entry in data.get("items") or []:
-            if not isinstance(entry, dict):
-                continue
-            raw_track = entry.get("item") or entry.get("track")
-            norm = self._norm_track(raw_track)
-            if norm:
-                tracks.append(norm)
-        return {
-            "tracks": tracks,
-            "total": int(data.get("total") or len(tracks)),
-            "offset": offset,
-            "hasMore": bool(data.get("next")),
-        }
-
-    def get_user_id(self) -> str:
-        if self._user_id:
-            return self._user_id
-        try:
-            data = self.request("GET", "/me")
-            if isinstance(data, dict) and data.get("id"):
-                self._user_id = str(data["id"])
-        except Exception:
-            pass
-        return self._user_id
-
-    def get_liked_tracks(self, limit: int = 50, offset: int = 0) -> dict[str, Any]:
-        data = self.request("GET", "/me/tracks", {"limit": min(limit, 50), "offset": offset})
-        tracks: list[dict[str, Any]] = []
-        for entry in data.get("items") or []:
-            if not isinstance(entry, dict):
-                continue
-            norm = self._norm_track(entry.get("track"))
-            if norm:
-                tracks.append(norm)
-        uid = self.get_user_id()
-        return {
-            "tracks": tracks,
-            "total": int(data.get("total") or len(tracks)),
-            "offset": offset,
-            "hasMore": bool(data.get("next")),
-            "contextUri": f"spotify:user:{uid}:collection" if uid else "",
-        }
-
-    @staticmethod
-    def _normalize_track_uri(uri_or_id: str) -> str:
-        s = str(uri_or_id or "").strip()
-        if not s:
-            return ""
-        if s.startswith("spotify:track:"):
-            return s
-        if ":" not in s:
-            return f"spotify:track:{s}"
-        return s
-
-    @staticmethod
-    def _extract_track_id(uri_or_id: str) -> str:
-        s = str(uri_or_id or "").strip()
-        if s.startswith("spotify:track:"):
-            return s.split(":")[-1]
-        return s
-
-    def check_saved_tracks(self, uris: list[str]) -> dict[str, bool]:
-        norm_uris: list[str] = []
-        seen: set[str] = set()
-        for raw in uris:
-            u = self._normalize_track_uri(raw)
-            if u and u.startswith("spotify:track:") and u not in seen:
-                seen.add(u)
-                norm_uris.append(u)
-        result: dict[str, bool] = {}
-        for i in range(0, len(norm_uris), 40):
-            chunk = norm_uris[i : i + 40]
-            try:
-                data = self.request("GET", "/me/library/contains", {"uris": ",".join(chunk)})
-            except RuntimeError as exc:
-                if "404" in str(exc) or "400" in str(exc):
-                    ids = [self._extract_track_id(u) for u in chunk]
-                    data = self.request("GET", "/me/tracks/contains", {"ids": ",".join(ids)})
-                else:
-                    raise
-            if isinstance(data, list):
-                for u, flag in zip(chunk, data):
-                    result[u] = bool(flag)
-        return result
-
-    def set_track_saved(self, uri_or_id: str, saved: bool) -> None:
-        uri = self._normalize_track_uri(uri_or_id)
-        if not uri or not uri.startswith("spotify:track:"):
-            raise RuntimeError("Invalid Spotify track URI")
-        method = "PUT" if saved else "DELETE"
-        try:
-            self.request(method, "/me/library", {"uris": uri})
-        except RuntimeError as exc:
-            if "404" in str(exc) or "400" in str(exc):
-                tid = self._extract_track_id(uri)
-                self.request(method, "/me/tracks", {"ids": tid})
-            else:
-                raise
-
-    @staticmethod
-    def _norm_artist(raw: dict[str, Any] | None) -> dict[str, Any] | None:
-        if not isinstance(raw, dict):
-            return None
-        aid = raw.get("id") or ""
-        uri = raw.get("uri") or ""
-        if not aid or not uri:
-            return None
-        images = raw.get("images") or []
-        cover_url = ""
-        if images:
-            sorted_imgs = sorted(images, key=lambda img: abs((img.get("width") or 300) - 300))
-            cover_url = sorted_imgs[0].get("url", "")
-        return {
-            "id": aid,
-            "uri": uri,
-            "name": raw.get("name") or "",
-            "coverUrl": cover_url,
-        }
-
-    @staticmethod
-    def _norm_album(raw: dict[str, Any] | None) -> dict[str, Any] | None:
-        if not isinstance(raw, dict):
-            return None
-        alid = raw.get("id") or ""
-        uri = raw.get("uri") or ""
-        if not alid or not uri:
-            return None
-        artists = raw.get("artists") or []
-        artist_names = [a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")]
-        images = raw.get("images") or []
-        cover_url = ""
-        if images:
-            sorted_imgs = sorted(images, key=lambda img: abs((img.get("width") or 300) - 300))
-            cover_url = sorted_imgs[0].get("url", "")
-        rel_date = str(raw.get("release_date") or "")
-        return {
-            "id": alid,
-            "uri": uri,
-            "name": raw.get("name") or "",
-            "artists": ", ".join(artist_names),
-            "albumType": str(raw.get("album_type") or "album"),
-            "releaseDate": rel_date,
-            "year": rel_date[:4] if len(rel_date) >= 4 else rel_date,
-            "totalTracks": int(raw.get("total_tracks") or 0),
-            "coverUrl": cover_url,
-        }
-
-    def search(self, query: str, limit: int = 10, rich: bool = False) -> dict[str, Any]:
-        req_limit = max(1, min(limit, 10))
-        if rich:
-            data = self.request(
-                "GET",
-                "/search",
-                {"q": query, "type": "track,artist,album", "limit": req_limit},
-            )
-            raw_tracks = (data.get("tracks") or {}).get("items") or []
-            raw_artists = (data.get("artists") or {}).get("items") or []
-            raw_albums = (data.get("albums") or {}).get("items") or []
-            return {
-                "tracks": [t for t in (self._norm_track(x) for x in raw_tracks) if t],
-                "artists": [a for a in (self._norm_artist(x) for x in raw_artists) if a][:6],
-                "albums": [al for al in (self._norm_album(x) for x in raw_albums) if al][:8],
-            }
-        data = self.request("GET", "/search", {"q": query, "type": "track", "limit": req_limit})
-        raw_tracks = (data.get("tracks") or {}).get("items") or []
-        tracks = [t for t in (self._norm_track(x) for x in raw_tracks) if t]
-        return {"tracks": tracks, "artists": [], "albums": []}
-
-    def get_artist_details(self, artist_id: str, artist_name: str = "") -> dict[str, Any]:
-        quoted_id = urllib.parse.quote(artist_id)
-
-        def fetch_artist() -> dict[str, Any]:
-            raw_artist = self.request("GET", f"/artists/{quoted_id}")
-            return self._norm_artist(raw_artist) or {
-                "id": artist_id,
-                "uri": f"spotify:artist:{artist_id}",
-                "name": artist_name,
-                "coverUrl": "",
-            }
-
-        def fetch_albums() -> list[dict[str, Any]]:
-            albums_data = self.request(
-                "GET",
-                f"/artists/{quoted_id}/albums",
-                {"include_groups": "album,single", "limit": 10},
-            )
-            raw_albums = albums_data.get("items") or []
-            albums = [al for al in (self._norm_album(x) for x in raw_albums) if al]
-            albums.sort(key=lambda a: a.get("releaseDate") or "", reverse=True)
-            return albums
-
-        def fetch_tracks(name_query: str) -> list[dict[str, Any]]:
-            if not name_query:
-                return []
-            try:
-                sr = self.request(
-                    "GET",
-                    "/search",
-                    {"q": f'artist:"{name_query}"', "type": "track", "limit": 10},
-                )
-                return [
-                    norm
-                    for raw_t in (sr.get("tracks") or {}).get("items") or []
-                    if (norm := self._norm_track(raw_t))
-                ]
-            except Exception:
-                return []
-
-        # Run artist metadata, releases, and popular track search in parallel
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            fut_artist = pool.submit(fetch_artist)
-            fut_albums = pool.submit(fetch_albums)
-            fut_tracks = pool.submit(fetch_tracks, artist_name) if artist_name else None
-            artist = fut_artist.result()
-            albums = fut_albums.result()
-            if fut_tracks is not None:
-                tracks = fut_tracks.result()
-            else:
-                tracks = fetch_tracks(str(artist.get("name") or ""))
-        return {"artist": artist, "tracks": tracks, "albums": albums}
-
-    def get_album_details(self, album_id: str) -> dict[str, Any]:
-        raw = self.request("GET", f"/albums/{urllib.parse.quote(album_id)}")
-        album = self._norm_album(raw) or {"id": album_id, "uri": f"spotify:album:{album_id}", "name": "", "artists": "", "coverUrl": ""}
-        raw_tracks = (raw.get("tracks") or {}).get("items") or []
-        tracks: list[dict[str, Any]] = []
-        for rt in raw_tracks:
-            if not isinstance(rt, dict):
-                continue
-            # Album track items omit nested album object; attach parent album info
-            enriched = dict(rt)
-            enriched["album"] = {
-                "name": album.get("name", ""),
-                "uri": album.get("uri", ""),
-                "images": raw.get("images") or [],
-            }
-            norm = self._norm_track(enriched)
-            if norm:
-                tracks.append(norm)
-        return {"album": album, "tracks": tracks}
-
-    def get_queue(self) -> dict[str, Any]:
-        data = self.request("GET", "/me/player/queue")
-        current = self._norm_track(data.get("currently_playing"))
-        queue = [t for t in (self._norm_track(x) for x in (data.get("queue") or [])) if t]
-        return {"current": current, "queue": queue[:50]}
-
-    def add_to_queue(self, uri: str, device_id: str | None = None) -> None:
-        query: dict[str, Any] = {"uri": uri}
-        if device_id:
-            query["device_id"] = device_id
-        self.request("POST", "/me/player/queue", query)
-
-    def transfer_playback(self, device_id: str, play: bool = False) -> None:
-        self.request("PUT", "/me/player", None, {"device_ids": [device_id], "play": play})
-
-    def play(
-        self,
-        uri: str | None = None,
-        context_uri: str | None = None,
-        device_id: str | None = None,
-        album_uri: str | None = None,
-        uris: list[str] | None = None,
-    ) -> None:
-        query = {"device_id": device_id} if device_id else None
-        effective_context = context_uri
-        if not effective_context and isinstance(uri, str) and uri.endswith(":collection"):
-            effective_context = uri
-            uri = None
-        is_collection = isinstance(effective_context, str) and effective_context.endswith(":collection")
-        clean_uris = [str(u) for u in (uris or []) if isinstance(u, str) and u.startswith("spotify:track:")]
-        if is_collection and not clean_uris:
-            # Spotify Web API rejects spotify:user:<id>:collection with 403 Restriction violated;
-            # resolve Liked Songs tracks upfront and play them directly as a track URI list.
-            liked = self.get_liked_tracks(limit=50, offset=0)
-            clean_uris = [str(t["uri"]) for t in liked.get("tracks") or [] if t.get("uri")]
-        if not effective_context and not clean_uris and uri and uri.startswith("spotify:track:") and album_uri:
-            effective_context = album_uri
-
-        body: dict[str, Any] = {}
-        if is_collection and clean_uris:
-            # Play the Liked Songs track list directly so Shuffle stays strictly inside Liked Songs.
-            if uri and uri.startswith("spotify:track:") and uri not in clean_uris:
-                clean_uris = [uri, *clean_uris[:99]]
-            body["uris"] = clean_uris[:100]
-            if uri and uri.startswith("spotify:track:"):
-                body["offset"] = {"uri": uri}
-        elif effective_context:
-            body["context_uri"] = effective_context
-            if uri and uri.startswith("spotify:track:"):
-                body["offset"] = {"uri": uri}
-        elif clean_uris:
-            body["uris"] = clean_uris[:100]
-            if uri and uri.startswith("spotify:track:") and uri in body["uris"]:
-                body["offset"] = {"uri": uri}
-        elif uri:
-            if uri.startswith("spotify:track:"):
-                body["uris"] = [uri]
-            else:
-                body["context_uri"] = uri
-
-        try:
-            self.request("PUT", "/me/player/play", query, body if body else None)
-        except RuntimeError as exc:
-            if device_id and ("403" in str(exc) or "404" in str(exc)):
-                self.transfer_playback(device_id, play=False)
-                time.sleep(0.7)
-                if "uris" in body and len(body["uris"]) == 1 and uri and uri.startswith("spotify:track:"):
-                    tid = uri.split(":")[-1]
-                    try:
-                        tr = self.request("GET", f"/tracks/{urllib.parse.quote(tid)}")
-                        alb = (tr.get("album") or {}).get("uri") if isinstance(tr, dict) else None
-                        if alb:
-                            body = {"context_uri": alb, "offset": {"uri": uri}}
-                    except Exception:
-                        pass
-                self.request("PUT", "/me/player/play", query, body if body else None)
-            else:
-                raise
-
-
-class LyricsService:
-    """Fetches and caches synced LRC / plain lyrics (Spicetify -> LRCLIB)."""
-
-    def __init__(self, cache_dir: Path) -> None:
-        self.dir = cache_dir / "lyrics"
-        self.dir.mkdir(parents=True, exist_ok=True)
-
-    def _cache_file(self, artist: str, title: str) -> Path:
-        key = f"{artist.lower().strip()}||{title.lower().strip()}"
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
-        return self.dir / f"{digest}.json"
-
-    def get_lyrics(
-        self,
-        title: str,
-        artist: str,
-        album: str = "",
-        duration_ms: int = 0,
-        track_id: str = "",
-        bridge: SpicetifyBridge | None = None,
-    ) -> dict[str, Any]:
-        title = title.strip()
-        artist = artist.strip()
-        if not title:
-            return {"synced": False, "lines": [], "plain": "", "source": ""}
-
-        cpath = self._cache_file(artist, title)
-        cached = read_json(cpath)
-        if isinstance(cached, dict) and (cached.get("lines") or cached.get("plain")):
-            return cached
-
-        if bridge is not None and bridge.is_connected() and track_id:
-            try:
-                sp = bridge.call("lyrics", {"trackId": track_id}, timeout=4.0)
-                if isinstance(sp, dict) and sp.get("lines"):
-                    res = {
-                        "synced": bool(sp.get("synced")),
-                        "lines": sp["lines"],
-                        "plain": "\n".join(l.get("text", "") for l in sp["lines"]),
-                        "source": "Spotify",
-                    }
-                    atomic_write_json(cpath, res)
-                    return res
-            except Exception:
-                pass
-
-        res = self._fetch_lrclib(title, artist, album, duration_ms)
-        if res.get("lines") or res.get("plain"):
-            atomic_write_json(cpath, res)
-        return res
-
-    def _fetch_lrclib(self, title: str, artist: str, album: str, duration_ms: int) -> dict[str, Any]:
-        params: dict[str, Any] = {"track_name": title, "artist_name": artist}
-        if album:
-            params["album_name"] = album
-        if duration_ms > 0:
-            params["duration"] = int(round(duration_ms / 1000.0))
-
-        data = self._http_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(params))
-        if isinstance(data, dict):
-            parsed = self._extract_lrclib_record(data)
-            if parsed:
-                return parsed
-
-        q = f"{artist} {title}".strip()
-        items = self._http_json(
-            "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q})
-        )
-        if isinstance(items, list) and items:
-            target_sec = duration_ms / 1000.0 if duration_ms > 0 else 0
-            best = None
-            best_score = -1e9
-            for rec in items:
-                if not isinstance(rec, dict):
-                    continue
-                has_sync = bool(rec.get("syncedLyrics"))
-                has_plain = bool(rec.get("plainLyrics"))
-                if not has_sync and not has_plain:
-                    continue
-                score = 100.0 if has_sync else 10.0
-                if target_sec > 0 and isinstance(rec.get("duration"), (int, float)):
-                    score -= abs(float(rec["duration"]) - target_sec)
-                if score > best_score:
-                    best_score = score
-                    best = rec
-            if best:
-                parsed = self._extract_lrclib_record(best)
-                if parsed:
-                    return parsed
-
-        return {"synced": False, "lines": [], "plain": "", "source": ""}
-
-    @staticmethod
-    def _extract_lrclib_record(rec: dict[str, Any]) -> dict[str, Any] | None:
-        synced_raw = rec.get("syncedLyrics") or ""
-        plain_raw = rec.get("plainLyrics") or ""
-        if synced_raw:
-            lines = parse_lrc(synced_raw)
-            if lines:
-                return {
-                    "synced": True,
-                    "lines": lines,
-                    "plain": plain_raw or "\n".join(l["text"] for l in lines),
-                    "source": "LRCLIB",
-                }
-        if plain_raw:
-            lines = [{"timeMs": -1, "text": ln} for ln in plain_raw.splitlines()]
-            return {
-                "synced": False,
-                "lines": lines,
-                "plain": plain_raw,
-                "source": "LRCLIB",
-            }
-        return None
-
-    @staticmethod
-    def _http_json(url: str) -> Any:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "NoctaliaSpotifyPlayer/1.0 (https://noctalia.dev)"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except Exception:
-            return None
+# Ensure sibling backend modules resolve cleanly regardless of working directory
+_BACKEND_DIR = str(Path(__file__).resolve().parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+from recommender import SmartRecommender, deduplicate_queue_items  # noqa: E402
+from storage import (  # noqa: E402
+    CoverCache,
+    EventBroadcaster,
+    LyricsService,
+    atomic_write_json,
+    parse_lrc,
+    read_json,
+)
+from transports import (  # noqa: E402
+    MPRIS_BUS,
+    MPRIS_PATH,
+    MPRIS_PLAYER,
+    WS_MAGIC,
+    MprisController,
+    SoloistManager,
+    SoloistWsClient,
+    SpicetifyBridge,
+)
+from webapi import (  # noqa: E402
+    SPOTIFY_API,
+    SPOTIFY_AUTH_URL,
+    SPOTIFY_SCOPES,
+    SPOTIFY_TOKEN_URL,
+    SpotifyWebApiClient,
+)
+
+__all__ = [
+    "MPRIS_BUS",
+    "MPRIS_PATH",
+    "MPRIS_PLAYER",
+    "SPOTIFY_API",
+    "SPOTIFY_AUTH_URL",
+    "SPOTIFY_SCOPES",
+    "SPOTIFY_TOKEN_URL",
+    "WS_MAGIC",
+    "CoverCache",
+    "EventBroadcaster",
+    "LyricsService",
+    "MprisController",
+    "ReusableThreadingHTTPServer",
+    "SmartRecommender",
+    "SoloistManager",
+    "SoloistWsClient",
+    "SpicetifyBridge",
+    "SpotifyDaemonState",
+    "SpotifyWebApiClient",
+    "atomic_write_json",
+    "deduplicate_queue_items",
+    "make_handler",
+    "parse_lrc",
+    "read_json",
+]
 
 
 class SpotifyDaemonState:
+    """Central state coordinator across Soloist, Web API, Spicetify, MPRIS, and SmartRecommender."""
+
     def __init__(
         self,
         data_dir: Path,
@@ -2233,6 +102,7 @@ class SpotifyDaemonState:
         soloist_name: str = "Noctalia",
         soloist_api_key: str = "",
         auto_launch_spotify: bool = True,
+        smart_shuffle_count: int = 3,
     ) -> None:
         self.data_dir = data_dir
         self.cache_dir = cache_dir
@@ -2240,6 +110,8 @@ class SpotifyDaemonState:
         self.mode = mode  # "auto" | "spicetify" | "webapi"
         self.playback_engine = playback_engine  # "soloist" | "spotify_desktop" | "auto"
         self.auto_launch_spotify = auto_launch_spotify
+        self.smart_shuffle_count = max(1, min(int(smart_shuffle_count), 10))
+
         self.covers = CoverCache(cache_dir)
         self.events = EventBroadcaster()
         self.bridge = SpicetifyBridge()
@@ -2255,6 +127,7 @@ class SpotifyDaemonState:
             api_key=soloist_api_key,
         )
         self.lyrics = LyricsService(cache_dir)
+        self.recommender = SmartRecommender(data_dir)
         if client_id:
             self.webapi.set_client_id(client_id)
         self.server: ThreadingHTTPServer | None = None
@@ -2268,16 +141,11 @@ class SpotifyDaemonState:
         self._cached_device_ts = 0.0
         self._play_lock = threading.Lock()
         self._play_gen = 0
+        self._removed_path = data_dir / "removed_queue.json"
         self._removed_lock = threading.Lock()
-        self._removed_queue_uris: dict[str, int] = {}
+        self._removed_queue_uris: dict[str, int] = self._load_removed_queue()
         self._last_auto_skip_uri = ""
         self._last_auto_skip_ts = 0.0
-        self._smart_lock = threading.Lock()
-        self._smart_seen_uris: set[str] = set()
-        self._smart_injected_uris: list[str] = []
-        self._smart_tracks_counter = 0
-        self._smart_injecting = False
-        self._radio_gen = 0
         self._activate_lock = threading.Lock()
         self._activating_soloist = False
         self._last_activate_ok_ts = 0.0
@@ -2289,6 +157,34 @@ class SpotifyDaemonState:
         self.maybe_autostart_soloist()
         if port > 0:
             self.ensure_soloist_active_async(initial_delay=1.5, allow_spotify_fallback=True)
+
+    @property
+    def _smart_lock(self) -> threading.Lock:
+        return self.recommender._lock
+
+    @property
+    def _smart_injected_uris(self) -> list[str]:
+        return self.recommender._injected_uris
+
+    def close(self) -> None:
+        self.soloist.stop()
+        self.covers.close()
+
+    def _load_removed_queue(self) -> dict[str, int]:
+        raw = read_json(self._removed_path)
+        if not isinstance(raw, dict):
+            return {}
+        ts = raw.get("ts")
+        counts = raw.get("counts")
+        if not isinstance(ts, (int, float)) or (time.time() - float(ts)) > 12 * 3600 or not isinstance(counts, dict):
+            return {}
+        return {str(u): int(c) for u, c in counts.items() if isinstance(u, str) and isinstance(c, (int, float)) and int(c) > 0}
+
+    def _save_removed_queue_locked(self) -> None:
+        try:
+            atomic_write_json(self._removed_path, {"ts": time.time(), "counts": dict(self._removed_queue_uris)})
+        except Exception:
+            pass
 
     def maybe_autostart_soloist(self) -> None:
         if (
@@ -2330,6 +226,7 @@ class SpotifyDaemonState:
             "mode": self.mode,
             "playbackEngine": self.playback_engine,
             "autoLaunchSpotify": self.auto_launch_spotify,
+            "smartShuffleCount": self.smart_shuffle_count,
             "activeBackend": self.active_backend(),
             "spicetify": self.bridge.info(),
             "soloist": self.soloist.info(),
@@ -2341,7 +238,7 @@ class SpotifyDaemonState:
             "mpris": self.mpris.get_controls(),
         }
 
-    # ── Smart Device Resolution & Wait ────────────────────────────────────────
+    # ── Smart Device Resolution & Headless Connect Activation ─────────────────
 
     def _find_matching_device(
         self,
@@ -2370,7 +267,6 @@ class SpotifyDaemonState:
                     return d
             return None
 
-        # auto: active -> soloist -> computer -> first available
         for d in devices:
             if d.get("is_active"):
                 return d
@@ -2432,7 +328,6 @@ class SpotifyDaemonState:
         if not self.webapi.is_authenticated():
             return False, None
 
-        # If Soloist failed initial login at boot (before Wi-Fi/VPN came up), restart it now!
         logged_in, _ = self.soloist.ws.auth_info()
         if not logged_in:
             if not self.soloist.is_running():
@@ -2440,11 +335,9 @@ class SpotifyDaemonState:
             elif self.soloist.needs_login_restart():
                 self.soloist.restart()
             if not self._wait_for_soloist_login(timeout_sec=min(8.0, max(3.0, wait_sec))):
-                # One more restart attempt if login failed transiently
                 self.soloist.restart()
                 self._wait_for_soloist_login(timeout_sec=6.0)
 
-        # Ask Soloist itself to assert active Connect device over WS/ctl
         if self.soloist.ws.is_connected():
             self.soloist.ws.send_command("activate")
         elif self.soloist.is_running():
@@ -2462,7 +355,6 @@ class SpotifyDaemonState:
                 dev_id = str(match["id"])
                 if match.get("is_active"):
                     return True, dev_id
-                # Device is visible in Connect cloud (inactive) -> silent transfer (play=False)
                 try:
                     self.webapi.transfer_playback(dev_id, play=False)
                 except Exception:
@@ -2481,14 +373,7 @@ class SpotifyDaemonState:
         headless_wait_sec: float = 12.0,
         network_wait_sec: float = 10.0,
     ) -> dict[str, Any]:
-        """Ensure the Soloist device ('Noctalia') is active in Spotify Connect.
-
-        1. Waits until Spotify Web API is actually reachable (handles slow Wi-Fi / Clash VPN at boot).
-        2. Restarts Soloist if it failed login before the network/VPN came up.
-        3. Attempts silent headless activation via Soloist + Web API transfer (no Spotify UI).
-        4. Only if headless activation still fails while network is up, launches official Spotify
-           desktop, selects 'Noctalia', and closes Spotify cleanly.
-        """
+        """Ensure the Soloist device ('Noctalia') is active in Spotify Connect."""
         if self.playback_engine not in ("soloist", "auto"):
             return {"ok": False, "reason": "engine_not_soloist"}
         if not self.webapi.is_authenticated():
@@ -2496,7 +381,6 @@ class SpotifyDaemonState:
         if not self.soloist.is_installed() or not self.soloist.has_api_key():
             return {"ok": False, "reason": "soloist_not_configured"}
 
-        # Phase 0: Wait for network / VPN (Clash Verge etc.) to reach Spotify API
         net_deadline = time.monotonic() + max(1.0, network_wait_sec)
         net_ok = False
         while time.monotonic() < net_deadline:
@@ -2513,7 +397,6 @@ class SpotifyDaemonState:
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
-        # Phase 1 & 2: Auto-recover login + headless activation (never touches Spotify desktop)
         ok, dev_id = self._try_headless_activate_soloist(wait_sec=headless_wait_sec)
         if ok:
             with self._activate_lock:
@@ -2525,7 +408,6 @@ class SpotifyDaemonState:
         if not allow_spotify_fallback:
             return {"ok": False, "deviceId": dev_id, "reason": "headless_failed"}
 
-        # Phase 3: Fallback — launch Spotify desktop briefly to wake Connect, select Soloist, then close Spotify
         was_spotify_running = self.mpris.is_running()
         launched_by_us = False
         if not was_spotify_running:
@@ -2562,7 +444,6 @@ class SpotifyDaemonState:
                 time.sleep(1.0)
         finally:
             if launched_by_us:
-                # Close Spotify desktop cleanly now that Noctalia has been selected
                 self.mpris.quit()
 
         if activated:
@@ -2595,7 +476,6 @@ class SpotifyDaemonState:
             try:
                 if initial_delay > 0:
                     time.sleep(initial_delay)
-                # Wait patiently for Wi-Fi / Clash VPN at boot (up to ~75s total) before ever using fallback
                 res = self.ensure_soloist_active(
                     allow_spotify_fallback=allow_spotify_fallback,
                     headless_wait_sec=12.0,
@@ -2605,7 +485,6 @@ class SpotifyDaemonState:
                     return
                 if res.get("reason") in ("engine_not_soloist", "not_authenticated", "soloist_not_configured"):
                     return
-                # One retry if network appeared right at the boundary
                 time.sleep(4.0)
                 self.ensure_soloist_active(
                     allow_spotify_fallback=allow_spotify_fallback,
@@ -2639,8 +518,6 @@ class SpotifyDaemonState:
             return None
 
         engine = self.playback_engine
-        # Fast path: avoid an extra GET /me/player/devices round-trip on every track click
-        # when Soloist WebSocket confirms the device is already logged in and active.
         if not force_refresh and engine in ("soloist", "auto") and self.soloist.ws.is_connected():
             ws_logged_in, ws_active = self.soloist.ws.auth_info()
             if ws_logged_in and ws_active:
@@ -2697,7 +574,6 @@ class SpotifyDaemonState:
                 return dev_id
             raise RuntimeError("Spotify launched, but the device did not register in Spotify Connect within 15 seconds.")
 
-        # auto mode
         if self.soloist.is_installed() and self.soloist.has_api_key():
             if not self.soloist.is_running():
                 self.soloist.start()
@@ -2714,7 +590,6 @@ class SpotifyDaemonState:
     # ── Unified Now-Playing (Soloist real-time WS -> Web API cache) ───────────
 
     def get_now_playing(self, force: bool = False) -> dict[str, Any]:
-        # Zero-latency path: read directly from Soloist's live WebSocket state
         if self._prefer_soloist_ctl():
             ws_snap = self.soloist.ws.get_snapshot()
             if ws_snap is not None and ws_snap.get("active"):
@@ -2775,7 +650,7 @@ class SpotifyDaemonState:
             snap["positionMs"] = min(proj, dur) if dur > 0 else proj
         return snap
 
-    # ── Library, Search, Queue, Play & Controls ───────────────────────────────
+    # ── Library, Search, Queue, Smart Shuffle, Play & Controls ────────────────
 
     def get_playlists(self) -> dict[str, Any]:
         backend = self.active_backend()
@@ -2786,8 +661,6 @@ class SpotifyDaemonState:
             items = res.get("playlists") if isinstance(res, dict) else (res or [])
             playlist_count = len(items)
         elif backend == "webapi":
-            # Fetch all user playlists and saved albums in parallel so the library
-            # sidebar matches Spotify Desktop's full Your Library list.
             with ThreadPoolExecutor(max_workers=2) as pool:
                 fut_pl = pool.submit(self.webapi.get_playlists)
                 fut_alb = pool.submit(self.webapi.get_saved_albums)
@@ -2866,7 +739,6 @@ class SpotifyDaemonState:
             cnt = self._removed_queue_uris.get(uri, 0)
             if cnt <= 0:
                 return False
-            # Deduplicate rapid buffering/playing frames for the exact same skip
             if uri == self._last_auto_skip_uri and (now - self._last_auto_skip_ts) < 1.5:
                 return False
             self._last_auto_skip_uri = uri
@@ -2875,115 +747,76 @@ class SpotifyDaemonState:
                 self._removed_queue_uris.pop(uri, None)
             else:
                 self._removed_queue_uris[uri] = cnt - 1
+            self._save_removed_queue_locked()
             return True
 
-    def _on_track_started_smart_shuffle(self, uri: str, artists: str) -> None:
+    def _on_track_started_smart_shuffle(self, uri: str, _artists: str) -> None:
         if not self.soloist.ws.is_smart_shuffle():
             return
-        with self._smart_lock:
-            self._smart_seen_uris.add(uri)
-            self._smart_tracks_counter += 1
-            should_inject = self._smart_tracks_counter >= 3
-            if should_inject:
-                self._smart_tracks_counter = 0
-        if should_inject:
-            self._trigger_smart_shuffle_async(count=2)
+        if self.recommender.on_track_started(uri, self.smart_shuffle_count):
+            self._trigger_smart_shuffle_async(count=self.smart_shuffle_count, settle_delay=0.3)
 
-    def _trigger_smart_shuffle_async(self, count: int = 3) -> None:
+    def _trigger_smart_shuffle_async(self, count: int | None = None, settle_delay: float = 0.0) -> None:
         if not self.webapi.is_authenticated():
             return
-        with self._smart_lock:
-            if self._smart_injecting:
-                return
-            self._smart_injecting = True
+        if not self.recommender.try_begin_inject():
+            return
+        batch = max(1, min(int(count if count is not None else self.smart_shuffle_count), 10))
         threading.Thread(
             target=self._inject_smart_shuffle_worker,
-            args=(count,),
+            args=(batch, settle_delay),
             daemon=True,
             name="smart-shuffle",
         ).start()
 
-    def _inject_smart_shuffle_worker(self, count: int) -> None:
-        import random
+    def _inject_smart_shuffle_worker(self, count: int, settle_delay: float = 0.0) -> None:
         try:
+            if settle_delay > 0:
+                time.sleep(settle_delay)
+            if not self.soloist.ws.is_smart_shuffle():
+                return
             snap = self.soloist.ws.get_snapshot() or self.get_now_playing(force=False)
-            cur_uri = str(snap.get("uri") or "")
-            artists_raw = str(snap.get("artists") or "")
-            primary_artist = artists_raw.split(",")[0].strip() if artists_raw else ""
-
-            exclude: set[str] = set()
-            if cur_uri:
-                exclude.add(cur_uri)
-            with self._smart_lock:
-                exclude.update(self._smart_seen_uris)
+            current_queue: list[dict[str, Any]] = []
             try:
                 qdata = self.webapi.get_queue()
-                for item in qdata.get("queue") or []:
-                    u = str(item.get("uri") or "")
-                    if u:
-                        exclude.add(u)
+                current_queue = list(qdata.get("queue") or [])
             except Exception:
                 pass
 
-            candidates: list[str] = []
-            # 1. Tracks by the current track's artist (matches active mood/vibe)
-            if primary_artist:
-                try:
-                    res = self.webapi.search(f'artist:"{primary_artist}"', limit=10, rich=False)
-                    for t in res.get("tracks") or []:
-                        u = str(t.get("uri") or "")
-                        if u and u not in exclude and u not in candidates:
-                            candidates.append(u)
-                except Exception:
-                    pass
-            # 2. Personalized top tracks from the user's listening taste
-            try:
-                top_data = self.webapi.request("GET", "/me/top/tracks", {"limit": 20, "time_range": "short_term"})
-                for raw in (top_data.get("items") or []) if isinstance(top_data, dict) else []:
-                    u = str(raw.get("uri") or "") if isinstance(raw, dict) else ""
-                    if u and u not in exclude and u not in candidates:
-                        candidates.append(u)
-            except Exception:
-                pass
-            # 3. Fallback to medium_term top tracks if short_term pool is small
-            if len(candidates) < count:
-                try:
-                    top_data = self.webapi.request("GET", "/me/top/tracks", {"limit": 20, "time_range": "medium_term"})
-                    for raw in (top_data.get("items") or []) if isinstance(top_data, dict) else []:
-                        u = str(raw.get("uri") or "") if isinstance(raw, dict) else ""
-                        if u and u not in exclude and u not in candidates:
-                            candidates.append(u)
-                except Exception:
-                    pass
-
-            if not candidates:
+            picked = self.recommender.pick_smart_shuffle_uris(
+                webapi=self.webapi,
+                count=count,
+                current_snap=snap or {},
+                current_queue=current_queue,
+            )
+            if not picked:
                 return
-            random.shuffle(candidates)
-            picked = candidates[: max(1, count)]
+
+            added = 0
             for u in picked:
                 if not self.soloist.ws.is_smart_shuffle():
                     break
                 try:
                     self.add_to_queue(u)
-                    with self._smart_lock:
-                        self._smart_seen_uris.add(u)
-                        self._smart_injected_uris.append(u)
+                    self.recommender.record_injected(u)
+                    added += 1
                 except Exception:
                     pass
+            if added > 0:
+                self.events.publish("queue_updated", {"source": "smart_shuffle", "added": added})
+                time.sleep(0.65)
+                self.events.publish("queue_updated", {"source": "smart_shuffle_settled", "added": added})
         finally:
-            with self._smart_lock:
-                self._smart_injecting = False
+            self.recommender.end_inject()
 
     def _purge_injected_queue(self) -> None:
         """Auto-skip any tracks previously injected by Smart Shuffle or Track Radio."""
-        with self._smart_lock:
-            self._radio_gen += 1
-            stale = list(self._smart_injected_uris)
-            self._smart_injected_uris.clear()
+        stale = self.recommender.pop_all_injected_for_purge()
         if stale:
             with self._removed_lock:
                 for u in stale:
                     self._removed_queue_uris[u] = self._removed_queue_uris.get(u, 0) + 1
+                self._save_removed_queue_locked()
 
     def search(self, query: str, limit: int = 10, wait_covers: int = 0, rich: bool = False) -> dict[str, Any]:
         backend = self.active_backend()
@@ -3028,27 +861,28 @@ class SpotifyDaemonState:
         return res
 
     def _enqueue_radio_tracks_async(self, uris: list[str]) -> None:
-        with self._smart_lock:
-            self._radio_gen += 1
-            my_gen = self._radio_gen
+        my_gen = self.recommender.next_radio_generation()
 
         def worker() -> None:
             time.sleep(0.35)
+            added = 0
             for u in uris:
-                with self._smart_lock:
-                    if self._radio_gen != my_gen:
-                        return
+                if not self.recommender.is_current_radio_gen(my_gen):
+                    return
                 try:
                     self.add_to_queue(u)
-                    with self._smart_lock:
-                        if self._radio_gen != my_gen:
-                            with self._removed_lock:
-                                self._removed_queue_uris[u] = self._removed_queue_uris.get(u, 0) + 1
-                            return
-                        self._smart_injected_uris.append(u)
+                    if not self.recommender.append_radio_injected(my_gen, u):
+                        with self._removed_lock:
+                            self._removed_queue_uris[u] = self._removed_queue_uris.get(u, 0) + 1
+                            self._save_removed_queue_locked()
+                        return
+                    added += 1
                     time.sleep(0.08)
                 except Exception:
                     pass
+            if added > 0:
+                self.events.publish("queue_updated", {"source": "track_radio", "added": added})
+
         threading.Thread(target=worker, daemon=True, name="track-radio-queue").start()
 
     def start_track_radio(
@@ -3057,147 +891,35 @@ class SpotifyDaemonState:
         seed_name: str = "",
         seed_artists: str = "",
     ) -> dict[str, Any]:
-        import random
         seed_uri = SpotifyWebApiClient._normalize_track_uri(uri)
         if not seed_uri or not seed_uri.startswith("spotify:track:"):
             raise RuntimeError("Invalid Spotify track URI for Track Radio.")
-        seed_id = SpotifyWebApiClient._extract_track_id(seed_uri)
 
-        seed_track: dict[str, Any] = {
-            "id": seed_id,
-            "uri": seed_uri,
-            "name": seed_name,
-            "artists": seed_artists,
-            "album": "",
-            "albumUri": "",
-            "durationMs": 0,
-            "coverUrl": "",
-            "coverPath": "",
-        }
-        artist_infos: list[tuple[str, str]] = []
-
-        if self.webapi.is_authenticated():
-            try:
-                raw_seed = self.webapi.request("GET", f"/tracks/{urllib.parse.quote(seed_id)}")
-                if isinstance(raw_seed, dict):
-                    norm = self.webapi._norm_track(raw_seed)
-                    if norm:
-                        seed_track = norm
-                    for a in raw_seed.get("artists") or []:
-                        if isinstance(a, dict) and a.get("name"):
-                            artist_infos.append((str(a.get("id") or ""), str(a.get("name") or "")))
-            except Exception:
-                pass
-
-        if not artist_infos and seed_track.get("artists"):
-            for part in str(seed_track["artists"]).split(","):
-                p = part.strip()
-                if p:
-                    artist_infos.append(("", p))
-
-        seen_uris: set[str] = {seed_uri}
-        artist_pool: list[dict[str, Any]] = []
-        vibe_pool: list[dict[str, Any]] = []
-
-        if self.webapi.is_authenticated():
-            from concurrent.futures import ThreadPoolExecutor
-
-            def fetch_artist_search(aname: str) -> list[dict[str, Any]]:
-                try:
-                    return list(self.webapi.search(f'artist:"{aname}"', limit=10, rich=False).get("tracks") or [])
-                except Exception:
-                    return []
-
-            def fetch_artist_albums_tracks(aid: str) -> list[dict[str, Any]]:
-                out: list[dict[str, Any]] = []
-                try:
-                    albs_data = self.webapi.request(
-                        "GET",
-                        f"/artists/{urllib.parse.quote(aid)}/albums",
-                        {"include_groups": "album,single", "limit": 4},
-                    )
-                    albs = albs_data.get("items") or [] if isinstance(albs_data, dict) else []
-                    for alb in albs[:2]:
-                        alid = alb.get("id") if isinstance(alb, dict) else ""
-                        if not alid:
-                            continue
-                        try:
-                            detail = self.webapi.get_album_details(str(alid))
-                            atracks = list(detail.get("tracks") or [])
-                            random.shuffle(atracks)
-                            out.extend(atracks[:3])
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-                return out
-
-            def fetch_seed_search() -> list[dict[str, Any]]:
-                if not seed_track.get("name"):
-                    return []
-                try:
-                    q_seed = f"{seed_track['name']} {artist_infos[0][1]}" if artist_infos else str(seed_track["name"])
-                    return list(self.webapi.search(q_seed, limit=10, rich=False).get("tracks") or [])
-                except Exception:
-                    return []
-
-            def fetch_top_tracks() -> list[dict[str, Any]]:
-                out: list[dict[str, Any]] = []
-                try:
-                    top_data = self.webapi.request("GET", "/me/top/tracks", {"limit": 20, "time_range": "short_term"})
-                    for raw in (top_data.get("items") or []) if isinstance(top_data, dict) else []:
-                        norm = self.webapi._norm_track(raw)
-                        if norm:
-                            out.append(norm)
-                except Exception:
-                    pass
-                return out
-
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                f_art_search = [pool.submit(fetch_artist_search, aname) for _, aname in artist_infos[:2] if aname]
-                f_art_albs = [pool.submit(fetch_artist_albums_tracks, aid) for aid, _ in artist_infos[:1] if aid]
-                f_seed_search = pool.submit(fetch_seed_search)
-                f_top = pool.submit(fetch_top_tracks)
-
-                for fut in f_art_search + f_art_albs:
-                    for t in fut.result():
-                        u = str(t.get("uri") or "")
-                        if u and u not in seen_uris:
-                            seen_uris.add(u)
-                            artist_pool.append(t)
-                for fut in (f_seed_search, f_top):
-                    for t in fut.result():
-                        u = str(t.get("uri") or "")
-                        if u and u not in seen_uris:
-                            seen_uris.add(u)
-                            vibe_pool.append(t)
-
-        random.shuffle(artist_pool)
-        random.shuffle(vibe_pool)
-
-        # Interleave artist tracks and vibe/top tracks for a balanced radio flow
-        mixed: list[dict[str, Any]] = []
-        ai, vi = 0, 0
-        while len(mixed) < 19 and (ai < len(artist_pool) or vi < len(vibe_pool)):
-            for _ in range(2):
-                if ai < len(artist_pool) and len(mixed) < 19:
-                    mixed.append(artist_pool[ai])
-                    ai += 1
-            if vi < len(vibe_pool) and len(mixed) < 19:
-                mixed.append(vibe_pool[vi])
-                vi += 1
-
+        seed_track, mixed = self.recommender.build_track_radio(
+            webapi=self.webapi,
+            seed_uri=seed_uri,
+            seed_name=seed_name,
+            seed_artists=seed_artists,
+        )
         radio_tracks = [seed_track, *mixed]
         seed_track["coverPath"] = self.covers.resolve(seed_track.get("coverUrl"), wait=False)
         self.enrich_covers(radio_tracks, wait_first=0)
 
-        # Start playing the seed track immediately and queue the radio mix in background
         self.play(uri=seed_uri, album_uri=str(seed_track.get("albumUri") or "") or None, _from_radio=True)
         queue_uris = [str(t["uri"]) for t in mixed[:12] if t.get("uri")]
         if queue_uris:
             self._enqueue_radio_tracks_async(queue_uris)
 
         return {"ok": True, "seed": seed_track, "tracks": radio_tracks}
+
+    def _current_loop_mode(self) -> str:
+        ws_snap = self.soloist.ws.get_snapshot()
+        if isinstance(ws_snap, dict) and ws_snap.get("loop"):
+            return str(ws_snap["loop"])
+        with self._np_lock:
+            if self._np_snapshot.get("loop"):
+                return str(self._np_snapshot["loop"])
+        return "None"
 
     def get_queue(self) -> dict[str, Any]:
         backend = self.active_backend()
@@ -3211,7 +933,7 @@ class SpotifyDaemonState:
             queue = res.get("queue") or []
         else:
             raise RuntimeError("No Spotify backend connected.")
-        # Filter out occurrences the user removed from queue (auto-skipped on playback)
+
         with self._removed_lock:
             rem_counts = dict(self._removed_queue_uris)
         if rem_counts:
@@ -3223,6 +945,9 @@ class SpotifyDaemonState:
                     continue
                 filtered.append(item)
             queue = filtered
+
+        queue = deduplicate_queue_items(current, queue, loop_mode=self._current_loop_mode())
+
         if isinstance(current, dict):
             current["coverPath"] = self.covers.resolve(current.get("coverUrl"))
         self.enrich_covers(queue)
@@ -3237,6 +962,7 @@ class SpotifyDaemonState:
             return {"ok": True, "backend": "spicetify"}
         with self._removed_lock:
             self._removed_queue_uris[uri] = self._removed_queue_uris.get(uri, 0) + 1
+            self._save_removed_queue_locked()
         return {"ok": True, "backend": "auto-skip"}
 
     def check_liked(self, uris: list[str]) -> dict[str, bool]:
@@ -3303,13 +1029,12 @@ class SpotifyDaemonState:
             my_gen = self._play_gen
         if uri and uri.startswith("spotify:track:"):
             self.soloist.ws.set_expected_track(uri, ttl=5.0)
-        # Starting normal playback clears any leftover Smart Shuffle / Track Radio injected tracks
         if not _from_radio:
             self._purge_injected_queue()
-        # If the user explicitly plays a track, make sure it is not auto-skipped
         if uri:
             with self._removed_lock:
-                self._removed_queue_uris.pop(uri, None)
+                if self._removed_queue_uris.pop(uri, None) is not None:
+                    self._save_removed_queue_locked()
         backend = self.active_backend()
         if backend == "spicetify" and (self.playback_engine != "soloist" or not self.webapi.is_authenticated()):
             if self._play_gen != my_gen:
@@ -3318,7 +1043,9 @@ class SpotifyDaemonState:
             self.invalidate_now_playing()
             return {"ok": True, "backend": "spicetify"}
 
-        # Fast-path local Soloist WebSocket when playing a single URI (or collection/playlist URI directly)
+        # Preserve album context via Web API when `album_uri` is available so single-track clicks
+        # from Search/Artist/Queue do not create a degenerate 1-track repeat loop in Spotify's queue.
+        has_album_ctx = bool(album_uri and self.webapi.is_authenticated())
         if self._prefer_soloist_ctl():
             ws_logged_in, _ = self.soloist.ws.auth_info()
             if not ws_logged_in and self.soloist.needs_login_restart():
@@ -3326,7 +1053,7 @@ class SpotifyDaemonState:
                 ws_logged_in, _ = self.soloist.ws.auth_info()
             if self._play_gen != my_gen:
                 return {"ok": True, "superseded": True}
-            if ws_logged_in and uri and not uri.endswith(":collection") and not context_uri and not uris:
+            if ws_logged_in and uri and not uri.endswith(":collection") and not context_uri and not uris and not has_album_ctx:
                 if self.soloist.ws.send_command("play", uri=uri):
                     self.invalidate_now_playing()
                     return {"ok": True, "backend": "soloist-ws"}
@@ -3370,6 +1097,7 @@ class SpotifyDaemonState:
                     raise
             self.invalidate_now_playing()
             return {"ok": True, "backend": "webapi", "deviceId": dev_id}
+
         target = uri or context_uri
         if target and self.mpris.is_running() and self.mpris.open_uri(target):
             return {"ok": True, "backend": "mpris"}
@@ -3407,8 +1135,6 @@ class SpotifyDaemonState:
                     self.webapi.request("PUT", endpoint, query)
                 except RuntimeError as exc:
                     if "403" in str(exc) and "Restriction violated" in str(exc):
-                        # Spotify returns 403 Restriction violated if player state just flipped
-                        # (already paused/playing) or Connect handoff is still settling.
                         fresh = self.webapi.get_player_state()
                         fresh_playing = bool(fresh.get("is_playing")) if fresh else None
                         if fresh_playing is not None and fresh_playing == (not want_pause):
@@ -3458,7 +1184,6 @@ class SpotifyDaemonState:
                     self.webapi.request("POST", "/me/player/previous", q_prev)
                 except RuntimeError as exc:
                     if "403" in str(exc) and "Restriction violated" in str(exc):
-                        # At the start of a playlist/radio Spotify rejects previous with 403; restart track instead.
                         q_seek: dict[str, Any] = {"position_ms": 0}
                         if dev_id:
                             q_seek["device_id"] = dev_id
@@ -3479,7 +1204,6 @@ class SpotifyDaemonState:
                 return {"ok": True, "via": "mpris"}
             if use_soloist:
                 if self.soloist.ws.send_command("seek", position_ms=pos_ms):
-                    # Optimistically update in-memory anchor so any immediate poll sees the new position
                     with self.soloist.ws._lock:
                         if self.soloist.ws._snapshot:
                             self.soloist.ws._snapshot["basePositionMs"] = pos_ms
@@ -3549,10 +1273,9 @@ class SpotifyDaemonState:
             smart = shuf_mode == "smart"
             self.soloist.ws.set_smart_shuffle(smart)
             if not smart:
-                with self._smart_lock:
-                    self._smart_tracks_counter = 0
-                # Ensure regular shuffle / off never plays tracks previously injected by Smart Shuffle
+                self.recommender.reset_counter()
                 self._purge_injected_queue()
+                self.events.publish("queue_updated", {"source": "shuffle_purge"})
 
             if use_soloist:
                 if self.soloist.ws.send_command("set_shuffle", enabled=st):
@@ -3566,20 +1289,20 @@ class SpotifyDaemonState:
                     if push_snap is not None:
                         self.events.publish("now_playing", push_snap)
                     if smart:
-                        self._trigger_smart_shuffle_async(count=3)
+                        self._trigger_smart_shuffle_async()
                     return {"ok": True, "via": "soloist-ws", "mode": shuf_mode}
                 ok, _ = self.soloist.ctl("shuffle", "on" if st else "off")
                 if ok:
                     self.invalidate_now_playing()
                     if smart:
-                        self._trigger_smart_shuffle_async(count=3)
+                        self._trigger_smart_shuffle_async()
                     return {"ok": True, "via": "soloist", "mode": shuf_mode}
             if self.bridge.is_connected() and self.playback_engine != "soloist":
                 self.bridge.call("shuffle", {"enabled": st, "mode": shuf_mode})
                 return {"ok": True, "via": "spicetify", "mode": shuf_mode}
             if use_mpris and self.mpris.set_prop("Shuffle", "b", "true" if st else "false"):
                 if smart:
-                    self._trigger_smart_shuffle_async(count=3)
+                    self._trigger_smart_shuffle_async()
                 return {"ok": True, "via": "mpris", "mode": shuf_mode}
             if self.webapi.is_authenticated():
                 dev_id = self.resolve_playback_device(allow_launch=False)
@@ -3589,7 +1312,7 @@ class SpotifyDaemonState:
                 self.webapi.request("PUT", "/me/player/shuffle", q)
                 self.invalidate_now_playing()
                 if smart:
-                    self._trigger_smart_shuffle_async(count=3)
+                    self._trigger_smart_shuffle_async()
                 return {"ok": True, "via": "webapi", "mode": shuf_mode}
 
         elif action == "loop":
@@ -3711,7 +1434,6 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    # Immediately send current live snapshot so subscriber is synced on connect
                     snap = state.soloist.ws.get_snapshot()
                     if snap is not None:
                         init_line = json.dumps({"event": "now_playing", "data": snap}, ensure_ascii=False)
@@ -3782,23 +1504,17 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                 elif path == "/api/queue":
                     self._send_json(200, state.get_queue())
                 elif path == "/api/lyrics":
-                    title = q("title")
-                    artist = q("artist")
-                    album = q("album")
-                    dur = int(q("duration_ms", "0") or 0)
-                    tid = q("track_id")
                     res = state.lyrics.get_lyrics(
-                        title=title,
-                        artist=artist,
-                        album=album,
-                        duration_ms=dur,
-                        track_id=tid,
+                        title=q("title"),
+                        artist=q("artist"),
+                        album=q("album"),
+                        duration_ms=int(q("duration_ms", "0") or 0),
+                        track_id=q("track_id"),
                         bridge=state.bridge,
                     )
                     self._send_json(200, res)
                 elif path == "/api/cover":
-                    url = q("url")
-                    local = state.covers.resolve(url, wait=True)
+                    local = state.covers.resolve(q("url"), wait=True)
                     self._send_json(200, {"path": local})
                 else:
                     self._send_json(404, {"error": "Not found"})
@@ -3819,6 +1535,8 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                         state.playback_engine = body["playbackEngine"]
                     if "autoLaunchSpotify" in body:
                         state.auto_launch_spotify = bool(body["autoLaunchSpotify"])
+                    if "smartShuffleCount" in body and isinstance(body["smartShuffleCount"], (int, float)):
+                        state.smart_shuffle_count = max(1, min(int(body["smartShuffleCount"]), 10))
                     state.soloist.configure(
                         device_name=body.get("soloistName") if isinstance(body.get("soloistName"), str) else None,
                         api_key=body.get("soloistApiKey") if isinstance(body.get("soloistApiKey"), str) else None,
@@ -3827,11 +1545,13 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                         state.soloist.stop()
                     else:
                         state.maybe_autostart_soloist()
-                        state.ensure_soloist_active_async(initial_delay=1.5, allow_spotify_fallback=True)
+                        if state.port > 0:
+                            state.ensure_soloist_active_async(initial_delay=1.5, allow_spotify_fallback=True)
                     self._send_json(200, state.status_payload())
                 elif path == "/api/soloist/start":
                     info = state.soloist.start()
-                    state.ensure_soloist_active_async(initial_delay=1.0, allow_spotify_fallback=True)
+                    if state.port > 0:
+                        state.ensure_soloist_active_async(initial_delay=1.0, allow_spotify_fallback=True)
                     self._send_json(200, info)
                 elif path == "/api/soloist/activate":
                     res = state.ensure_soloist_active(
@@ -3896,8 +1616,7 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                     if not uri:
                         self._send_json(400, {"error": "Missing uri"})
                         return
-                    saved = bool(body.get("saved", True))
-                    self._send_json(200, state.set_liked(uri, saved))
+                    self._send_json(200, state.set_liked(uri, bool(body.get("saved", True))))
                 elif path == "/api/radio/track":
                     uri = str(body.get("uri") or "")
                     if not uri:
@@ -3912,17 +1631,15 @@ p{{margin:0;line-height:1.5;color:#ccc}}</style></head><body><main><h1>{html.esc
                         ),
                     )
                 elif path == "/api/player":
-                    action = str(body.get("action") or "")
-                    self._send_json(200, state.player_action(action, body))
+                    self._send_json(200, state.player_action(str(body.get("action") or ""), body))
                 elif path == "/api/auth/start":
-                    res = state.webapi.start_pkce_auth(body.get("clientId"))
-                    self._send_json(200, res)
+                    self._send_json(200, state.webapi.start_pkce_auth(body.get("clientId")))
                 elif path == "/api/auth/logout":
                     state.webapi.logout()
                     self._send_json(200, {"ok": True})
                 elif path == "/api/shutdown":
                     self._send_json(200, {"ok": True})
-                    state.soloist.stop()
+                    state.close()
                     if state.server is not None:
                         threading.Thread(target=state.server.shutdown, daemon=True).start()
                 else:
@@ -3947,6 +1664,7 @@ def main() -> int:
     parser.add_argument("--soloist-name", default="Noctalia")
     parser.add_argument("--soloist-api-key", default="")
     parser.add_argument("--auto-launch-spotify", default="true")
+    parser.add_argument("--smart-shuffle-count", type=int, default=3)
     parser.add_argument(
         "--data-dir",
         default=str(Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "noctalia-spotify-player"),
@@ -3967,6 +1685,7 @@ def main() -> int:
         soloist_name=args.soloist_name,
         soloist_api_key=args.soloist_api_key,
         auto_launch_spotify=(str(args.auto_launch_spotify).lower() != "false"),
+        smart_shuffle_count=args.smart_shuffle_count,
     )
 
     try:
@@ -3978,7 +1697,7 @@ def main() -> int:
     state.server = server
 
     def handle_sig(_signum: int, _frame: Any) -> None:
-        state.soloist.stop()
+        state.close()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, handle_sig)
@@ -3987,7 +1706,7 @@ def main() -> int:
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
-        state.soloist.stop()
+        state.close()
         server.server_close()
     return 0
 

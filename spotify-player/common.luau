@@ -42,6 +42,14 @@ function M.searchLimit(): number
   return 10
 end
 
+function M.smartShuffleCount(): number
+  local cnt = noctalia.getConfig("smart_shuffle_count")
+  if type(cnt) == "number" then
+    return math.clamp(math.floor(cnt), 1, 10)
+  end
+  return 3
+end
+
 function M.autoLaunchSpotify(): boolean
   return noctalia.getConfig("auto_launch_spotify") ~= false
 end
@@ -309,6 +317,38 @@ function M.extractTrackId(mp: any): string
   local fromTid = tid:match("track[:/]([A-Za-z0-9]+)")
   if fromTid then
     return fromTid
+  end
+  return ""
+end
+
+function M.extractTrackKey(raw: any): string
+  local s = tostring(raw or "")
+  if s == "" then
+    return ""
+  end
+  local id = string.match(s, "spotify:track:([%w]+)")
+  if id ~= nil and id ~= "" then
+    return id
+  end
+  if string.find(s, ":", 1, true) ~= nil then
+    local tail = string.match(s, ":([^:]+)$")
+    if tail ~= nil and tail ~= "" then
+      return tail
+    end
+  end
+  return s
+end
+
+function M.normalizeTrackUri(uriOrId: string?): string
+  local s = noctalia.string.trim(tostring(uriOrId or ""))
+  if s == "" then
+    return ""
+  end
+  if s:sub(1, 14) == "spotify:track:" then
+    return s
+  end
+  if s:find(":", 1, true) == nil then
+    return `spotify:track:{s}`
   end
   return ""
 end
